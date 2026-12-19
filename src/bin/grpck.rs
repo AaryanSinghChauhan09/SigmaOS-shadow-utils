@@ -8,8 +8,8 @@
 
 use shadow_utils::{
     basename, commonio_lock, commonio_unlock, getdef_bool, getdef_ulong, getpwnam,
-    is_valid_group_name, nscd_flush_cache, process_root_flag, scan_opts, sssd_flush_cache,
-    syslog_send, under_root, yes_or_no, CommonioDb, Ctx, DbKind, OptSpec, SgrpEntry, E_SUCCESS,
+    is_valid_group_name, nscd_flush_cache, process_root_flag, sssd_flush_cache, syslog_send,
+    under_root, yes_or_no, CommonioDb, Ctx, DbKind, Getopt, OptSpec, SgrpEntry, E_SUCCESS,
 };
 
 // grpck.c local exit codes (exitcodes.h defaults overridden in grpck.c).
@@ -152,6 +152,7 @@ fn open_files(
         setname: !operands.is_empty(),
         group_max_members: 0,
         file_stat: None,
+        nss_group_file: under_root(root, "/etc/group"),
     };
 
     let login_defs = under_root(root, "/etc/login.defs");
@@ -186,6 +187,7 @@ fn open_files(
         setname: sgr_setname,
         group_max_members: 0,
         file_stat: None,
+        nss_group_file: under_root(root, "/etc/group"),
     });
 
     let mut files = Files {
@@ -670,7 +672,7 @@ fn main() -> std::process::ExitCode {
     let prog = basename(&argv0);
 
     let mut errbuf: Vec<u8> = Vec::new();
-    let root = match process_root_flag("-R", &argv, &prog, &mut errbuf) {
+    let root = match process_root_flag(SPECS, &argv, &prog, &argv0, &mut errbuf) {
         Ok(r) => r,
         Err(code) => {
             use std::io::Write;
@@ -679,14 +681,14 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let scan = scan_opts(&argv[1..], SPECS, &argv0);
+    let mut g = Getopt::new(&argv[1..], SPECS, &argv0);
     let mut flg = Flags {
         read_only: false,
         sort_mode: false,
         silence_warnings: false,
     };
-    for (c, _arg) in &scan.opts {
-        match *c {
+    for (c, _arg) in &mut g {
+        match c {
             'h' => usage(&mut ctx, E_SUCCESS),
             'q' => {} // accepted, ignored
             'r' => flg.read_only = true,
@@ -701,11 +703,11 @@ fn main() -> std::process::ExitCode {
         let _ = ctx.flush();
         std::process::exit(E_USAGE_LOCAL);
     }
-    if scan.operands.len() > 2 {
+    if g.operands.len() > 2 {
         usage(&mut ctx, E_USAGE_LOCAL);
     }
 
-    let mut files = open_files(&flg, &root, &scan.operands, &prog, &mut ctx);
+    let mut files = open_files(&flg, &root, &g.operands, &prog, &mut ctx);
 
     let (errors, changed) = if flg.sort_mode {
         files.gr.sort_grp();

@@ -458,36 +458,14 @@ fn utmp_login_user(path: &Path) -> Option<String> {
     last
 }
 
-/// getuid() via /proc/self/status (safe; no libc needed).
+/// getuid() — the real syscall (works inside a chroot, unlike /proc).
 pub fn my_uid() -> u32 {
-    if let Ok(s) = fs::read_to_string("/proc/self/status") {
-        for line in s.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                if let Some(first) = rest.split_whitespace().next() {
-                    if let Ok(u) = first.parse::<u32>() {
-                        return u;
-                    }
-                }
-            }
-        }
-    }
-    u32::MAX
+    rustix::process::getuid().as_raw()
 }
 
-/// getgid() via /proc/self/status.
+/// getgid() — the real syscall.
 pub fn my_gid() -> u32 {
-    if let Ok(s) = fs::read_to_string("/proc/self/status") {
-        for line in s.lines() {
-            if let Some(rest) = line.strip_prefix("Gid:") {
-                if let Some(first) = rest.split_whitespace().next() {
-                    if let Ok(g) = first.parse::<u32>() {
-                        return g;
-                    }
-                }
-            }
-        }
-    }
-    u32::MAX
+    rustix::process::getgid().as_raw()
 }
 
 /// get_my_pwent: getlogin → xgetpwnam if pw_uid == ruid, else xgetpwuid.
@@ -647,6 +625,171 @@ pub struct OptScan {
 /// GNU getopt_long permutation emulation over args WITHOUT argv[0].
 /// Options may appear after operands; `--` ends option processing;
 /// clusters supported; unique long-option prefixes accepted.
+/// Lazy getopt_long(3) emulation — one option per `next()` call, with
+/// diagnostics printed to stderr (unbuffered, like real getopt) exactly
+/// when the offending option is reached. This mirrors Debian's patched
+/// shadow-utils where process_root_flag() runs a full getopt pass and
+/// process_flags() runs a second one: laziness matters because a `-h`
+/// (or other early-exit option) truncates the second pass before later
+/// bad options are ever diagnosed.
+pub struct Getopt<'a> {
+    args: &'a [String],
+    specs: &'a [OptSpec],
+    /// argv[0] verbatim — getopt diagnostics use it unmodified.
+    prog: &'a str,
+    i: usize,
+    end_opts: bool,
+    /// Remaining chars of the current short-option cluster.
+    cluster: std::collections::VecDeque<char>,
+    /// Non-option arguments collected so far (getopt permutation).
+    pub operands: Vec<String>,
+}
+
+impl<'a> Getopt<'a> {
+    pub fn new(args: &'a [String], specs: &'a [OptSpec], prog: &'a str) -> Self {
+        Self {
+            args,
+            specs,
+            prog,
+            i: 0,
+            end_opts: false,
+            cluster: std::collections::VecDeque::new(),
+            operands: Vec::new(),
+        }
+    }
+
+    /// Next option as (val, optarg); '?' on any getopt diagnostic
+    /// (already printed). Returns None at end of options.
+    fn next_opt(&mut self) -> Option<(char, Option<String>)> {
+        loop {
+            if let Some(c) = self.cluster.pop_front() {
+                return Some(self.finish_short(c));
+            }
+            if self.i >= self.args.len() {
+                return None;
+            }
+            let a = self.args[self.i].clone();
+            self.i += 1;
+            if self.end_opts {
+                self.operands.push(a);
+                continue;
+            }
+            if a == "--" {
+                self.end_opts = true;
+                continue;
+            }
+            if a == "-" || !a.starts_with('-') {
+                self.operands.push(a);
+                continue;
+            }
+            if let Some(long) = a.strip_prefix("--") {
+                let (name, inline_arg) = match long.split_once('=') {
+                    Some((n, v)) => (n, Some(v.to_string())),
+                    None => (long, None),
+                };
+                if name.is_empty() {
+                    self.operands.push(a);
+                    continue;
+                }
+                let mut matches: Vec<&OptSpec> =
+                    self.specs.iter().filter(|s| s.long == name).collect();
+                if matches.is_empty() {
+                    matches = self
+                        .specs
+                        .iter()
+                        .filter(|s| s.long.starts_with(name))
+                        .collect();
+                }
+                if matches.is_empty() {
+                    eprintln!("{}: unrecognized option '--{}'", self.prog, name);
+                    return Some(('?', None));
+                }
+                if matches.len() > 1 {
+                    let mut names: Vec<&str> = matches.iter().map(|s| s.long).collect();
+                    names.sort_unstable();
+                    eprintln!(
+                        "{}: option '--{}' is ambiguous; possibilities:{}",
+                        self.prog,
+                        name,
+                        names
+                            .iter()
+                            .map(|n| format!(" '--{}'", n))
+                            .collect::<String>()
+                    );
+                    return Some(('?', None));
+                }
+                let spec = matches[0];
+                return Some(match spec.has_arg {
+                    0 => {
+                        if inline_arg.is_some() {
+                            eprintln!(
+                                "{}: option '--{}' doesn't allow an argument",
+                                self.prog, spec.long
+                            );
+                            ('?', None)
+                        } else {
+                            (spec.short, None)
+                        }
+                    }
+                    1 => {
+                        if let Some(v) = inline_arg {
+                            (spec.short, Some(v))
+                        } else if self.i < self.args.len() {
+                            let v = self.args[self.i].clone();
+                            self.i += 1;
+                            (spec.short, Some(v))
+                        } else {
+                            eprintln!(
+                                "{}: option '--{}' requires an argument",
+                                self.prog, spec.long
+                            );
+                            ('?', None)
+                        }
+                    }
+                    _ => (spec.short, inline_arg),
+                });
+            }
+            // short cluster: queue remaining chars; the loop's cluster
+            // branch emits them one per next() call.
+            self.cluster = a[1..].chars().collect();
+        }
+    }
+
+    /// Resolve one short-option char against the specs.
+    fn finish_short(&mut self, c: char) -> (char, Option<String>) {
+        let Some(spec) = self.specs.iter().find(|s| s.short == c) else {
+            eprintln!("{}: invalid option -- '{}'", self.prog, c);
+            return ('?', None);
+        };
+        match spec.has_arg {
+            0 => (c, None),
+            1 => {
+                if !self.cluster.is_empty() {
+                    let v: String = self.cluster.drain(..).collect();
+                    (c, Some(v))
+                } else if self.i < self.args.len() {
+                    let v = self.args[self.i].clone();
+                    self.i += 1;
+                    (c, Some(v))
+                } else {
+                    eprintln!("{}: option requires an argument -- '{}'", self.prog, c);
+                    ('?', None)
+                }
+            }
+            // Optional-arg short options take no argument; the rest of
+            // the cluster continues as further options.
+            _ => (c, None),
+        }
+    }
+}
+
+impl<'a> Iterator for Getopt<'a> {
+    type Item = (char, Option<String>);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_opt()
+    }
+}
+
 pub fn scan_opts(args: &[String], specs: &[OptSpec], prog: &str) -> OptScan {
     let mut opts = Vec::new();
     let mut operands = Vec::new();
@@ -1099,41 +1242,39 @@ fn strtoul10_prefix(s: &str) -> Option<u64> {
 // process_root_flag — libmisc/root_flag.c (chroot emulation via prefix)
 // ---------------------------------------------------------------------------
 
-/// Scan argv (WITH argv[0]) for the first "-R"/"--root"/"--root=" token,
-/// replicating process_root_flag: it runs before getopt and consumes the
-/// following argv element as the path unconditionally.
-/// Returns Ok(Some(root)) or Err(exit_code) after printing the diagnostic.
+/// Debian-patched process_root_flag(): runs a full getopt_long pass
+/// over the tool's own option specs (argv[0] verbatim for diagnostics),
+/// collecting only the --root option's argument. getopt errors are
+/// printed during the scan and '?' results ignored; a second root
+/// option exits E_BAD_ARG immediately. Afterwards optind resets and the
+/// caller's process_flags() runs getopt a second time — reproducing the
+/// observed double diagnostics. `prog` is the basename used by
+/// log_get_progname() messages; `prog0` is argv[0] for getopt.
 pub fn process_root_flag(
-    short_opt: &str,
+    specs: &[OptSpec],
     argv: &[String],
     prog: &str,
+    prog0: &str,
     ctx_err: &mut Vec<u8>,
 ) -> Result<Option<String>, i32> {
+    // shortopt(lopts, "root"): the short char bound to long "root".
+    let Some(sopt) = specs.iter().find(|s| s.long == "root").map(|s| s.short) else {
+        ctx_err.extend_from_slice(format!("{}: shortopt: ENOENT\n", prog).as_bytes());
+        return Err(1);
+    };
     let mut newroot: Option<String> = None;
-    // C loops i=0..argc — includes argv[0]; harmless since it can't match.
-    let mut i = 0usize;
-    while i < argv.len() {
-        let a = &argv[i];
-        let val_inline = a.strip_prefix("--root=").map(|v| v.to_string());
-        if a == "--root" || a == short_opt || val_inline.is_some() {
+    let mut g = Getopt::new(&argv[1..], specs, prog0);
+    for (c, arg) in &mut g {
+        if c == sopt {
             if newroot.is_some() {
                 ctx_err
                     .extend_from_slice(format!("{}: multiple --root options\n", prog).as_bytes());
                 return Err(E_BAD_ARG);
             }
-            if let Some(v) = val_inline {
+            if let Some(v) = arg {
                 newroot = Some(v);
-            } else if i + 1 == argv.len() {
-                ctx_err.extend_from_slice(
-                    format!("{}: option '{}' requires an argument\n", prog, a).as_bytes(),
-                );
-                return Err(E_BAD_ARG);
-            } else {
-                i += 1;
-                newroot = Some(argv[i].clone());
             }
         }
-        i += 1;
     }
     let Some(root) = newroot else {
         return Ok(None);
@@ -1424,8 +1565,10 @@ fn c_isspace(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-/// is_valid_name(): Debian-relaxed rule ^[^-~+:,\s][^:,\s]*$ — first char
-/// must not be NUL/-/~/+; no ':' ',' or isspace anywhere.
+/// is_valid_name(): Debian rule — reject empty, leading '-'/`~`/`+`,
+/// any ':'/','/isspace, and names that are entirely numeric, entirely
+/// hex (0x…), or entirely octal (0o…). `allow_bad_names` bypasses all
+/// character rules (length caps still apply in the callers).
 fn is_valid_name(name: &str) -> bool {
     if ALLOW_BAD_NAMES.load(std::sync::atomic::Ordering::SeqCst) {
         return true;
@@ -1434,7 +1577,26 @@ fn is_valid_name(name: &str) -> bool {
     if b.is_empty() || matches!(b[0], b'-' | b'~' | b'+') {
         return false;
     }
-    !b.iter().any(|&c| c == b':' || c == b',' || c_isspace(c))
+    let mut is_numeric = true;
+    let mut is_hex = b.len() >= 2 && b[0] == b'0' && b[1] == b'x';
+    let mut is_octal = b.len() >= 2 && b[0] == b'0' && b[1] == b'o';
+    for (i, &c) in b.iter().enumerate() {
+        if c == b':' || c == b',' || c_isspace(c) {
+            return false;
+        }
+        if !c.is_ascii_digit() {
+            is_numeric = false;
+        }
+        if i >= 2
+            && !(c.is_ascii_digit() || (b'A'..=b'F').contains(&c) || (b'a'..=b'f').contains(&c))
+        {
+            is_hex = false;
+        }
+        if i >= 2 && !(b'0'..=b'7').contains(&c) {
+            is_octal = false;
+        }
+    }
+    !(is_numeric || is_hex || is_octal)
 }
 
 /// is_valid_user_name(): length cap (utmp ut_user = 32) applies even
@@ -1545,6 +1707,9 @@ pub struct CommonioDb {
     /// exist (O_CREAT path) — commonio_close then uses the per-kind
     /// default mode with uid 0 and the "shadow" group's gid.
     pub file_stat: Option<FileStat>,
+    /// Resolved /etc/group path for the getgrnam("shadow") gid lookup
+    /// commonio_close performs on the O_CREAT new-file path.
+    pub nss_group_file: PathBuf,
 }
 
 /// stat(2) fields commonio_close() needs from the open file.
@@ -1833,9 +1998,11 @@ impl CommonioDb {
 // pwio/shadowio serializers — putpwent/putspent + valid_field
 // ---------------------------------------------------------------------------
 
-/// valid_field(): field must not contain ':' or '\n'.
+/// valid_field(): field must not contain an illegal char (sep bytes or,
+/// since Debian 4ubuntu3.4, any iscntrl() byte — \x00-\x1f and \x7f).
 fn valid_field(s: &str, sep: &str) -> bool {
-    !s.bytes().any(|b| sep.as_bytes().contains(&b))
+    !s.bytes()
+        .any(|b| sep.as_bytes().contains(&b) || b < 0x20 || b == 0x7f)
 }
 
 /// passwd_put() + putpwent(): "name:passwd:uid:gid:gecos:dir:shell\n".
@@ -1983,7 +2150,12 @@ fn write_db_file(db: &CommonioDb) -> bool {
     let st = db.file_stat;
     let (perm, uid, gid, existed) = match st {
         Some(s) => (s.mode & 0o7777, s.uid, s.gid, true),
-        None => (db.default_st_mode(), 0, shadow_group_gid(&db.path), false),
+        None => (
+            db.default_st_mode(),
+            0,
+            shadow_group_gid(&db.nss_group_file),
+            false,
+        ),
     };
 
     // create_backup(): only when the file existed at open time (the
@@ -2103,6 +2275,26 @@ static LOCK_COUNT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::
 pub static NCSD_NEED_RELOAD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static PWD_LOCK_FD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+/// strerror(errno) approximation for paths where C callers print the
+/// errno left behind by a failed syscall inside a bool-returning helper
+/// (e.g. vipw's `vipwexit(msg, errno, ret)` after a failed lock).
+static LAST_ERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Record the strerror text of a failed syscall.
+pub fn set_last_err(e: &std::io::Error) {
+    *LAST_ERR.lock().unwrap() = Some(io_err_text(e));
+}
+
+/// strerror(errno) approximation: last recorded error text, or
+/// "Success" (strerror(0)) when nothing failed — matching a stale or
+/// unset errno.
+pub fn last_err() -> String {
+    LAST_ERR
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| "Success".to_string())
+}
 
 /// geteuid() != 0.
 fn non_root() -> bool {
@@ -2170,6 +2362,7 @@ fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
     {
         Ok(f) => f,
         Err(e) => {
+            set_last_err(&e);
             if log {
                 eprintln!("{}: {}: {}", prog, file, io_err_text(&e));
             }
@@ -2201,6 +2394,7 @@ fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
     }) {
         Ok(n) => n,
         Err(e) => {
+            set_last_err(&e);
             if log {
                 eprintln!("{}: {}: {}", prog, lock, io_err_text(&e));
             }
@@ -2291,7 +2485,10 @@ fn lckpwdf(lock_dir: &Path) -> bool {
         .open(&path)
     {
         Ok(f) => f,
-        Err(_) => return false,
+        Err(e) => {
+            set_last_err(&e);
+            return false;
+        }
     };
     // flock LOCK_EX|LOCK_NB approximates glibc's fcntl lock; sufficient
     // for sequential runs (the fd is held until ulckpwdf).
@@ -2302,7 +2499,10 @@ fn lckpwdf(lock_dir: &Path) -> bool {
             *g = Some(f);
             true
         }
-        Err(_) => false,
+        Err(e) => {
+            set_last_err(&std::io::Error::from_raw_os_error(e.raw_os_error()));
+            false
+        }
     }
 }
 
@@ -2317,9 +2517,10 @@ pub fn commonio_lock(db: &mut CommonioDb, lock_dir: &Path, prog: &str, ctx: &mut
     if db.locked {
         return true;
     }
-    if !db.setname {
-        // HAVE_LCKPWDF path: lckpwdf once (lock_count == 0), then a
-        // single nowait attempt; on failure ulckpwdf and bail.
+    if db.filename.starts_with("/etc/") && !db.setname {
+        // HAVE_LCKPWDF path (Debian 4ubuntu3.4+: only for /etc/ dbnames):
+        // lckpwdf once (lock_count == 0), then a single nowait attempt;
+        // on failure ulckpwdf and bail.
         let count = LOCK_COUNT.load(std::sync::atomic::Ordering::SeqCst);
         if count == 0 && !lckpwdf(lock_dir) {
             if non_root() {

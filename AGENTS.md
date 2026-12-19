@@ -14,11 +14,17 @@ SigmaOS component. Automated agents must:
 
 Faithful ports of shadow-utils 4.13 inspection tools. Shared `src/lib.rs`
 replicates sgetspent/sgetpwent parsing, getlong/get_uid/getrange, login.defs
-lookup (getdef_ulong), process_root_flag (chroot emulated by path prefixing —
-`-R` file access resolves under the root dir; times render UTC inside a
-chroot like the real tools do without /etc/localtime), getopt_long
-emulation (argv[0]-verbatim getopt diagnostics, basename elsewhere), and
-C-stdio stdout/stderr buffering order (stderr first on merged captures).
+lookup (getdef_ulong), Debian 4ubuntu3.4 process_root_flag — a full
+getopt_long pass over the tool's own specs that prints each diagnostic
+once, then process_flags' second pass prints them again (lazy Getopt
+iterator preserves early-exit truncation); `-R` file access resolves
+under the root dir except vipw, which performs a real chroot(2) so the
+editor subprocess sees chroot paths (times render UTC inside a chroot
+like the real tools do without /etc/localtime), chkname numeric/hex/
+octal name rejection, 0440 default modes for new [g]shadow files,
+getopt_long emulation (argv[0]-verbatim getopt diagnostics, basename
+elsewhere), and C-stdio stdout/stderr buffering order (stderr first on
+merged captures).
 
 - `nologin`: message + LOG_CRIT/LOG_AUTH syslog datagram, exit 1.
 - `expiry`: -c agecheck+isexpired status, -f expire() → setup_uid_gid
@@ -58,11 +64,25 @@ Parser fidelity notes (verified empirically):
   strings); exotic getdate inputs may diverge — the parsed value is
   never observable through `-l` anyway.
 
-Differential-verified vs Debian shadow 4.13+dfsg1-4ubuntu3.2: 87 + 72
-chage + 82 pwck/grpck + 240 conv cases byte-identical (stdout/stderr/
-rc plus resulting file bytes incl. modes) covering -R chroot fixtures,
-u32-boundary shadow fields, non-root permission paths, O_CREAT file
-creation, orphan/duplicate entries, and error paths.
+Differential-verified vs Debian shadow 4.13+dfsg1-4ubuntu3.4: 87 +
+72 chage + 82 pwck/grpck + 240 conv + 36 vipw/vigr + 45 NSS cases
+byte-identical (stdout/stderr/rc plus resulting file bytes incl.
+modes) covering -R chroot fixtures, u32-boundary shadow fields,
+non-root permission paths, O_CREAT file creation, orphan/duplicate
+entries, getopt double-diagnostics, and error paths.
+
+Debian 4ubuntu3.4 delta notes (oracle upgraded mid-port):
+
+- process_root_flag is getopt-based: one full pass printing every
+  diagnostic, optind reset, second pass in process_flags — each bad
+  option prints twice unless an early-exit option (-h) truncates pass 2.
+- chkname rejects all-numeric, 0x-hex, and 0o-octal names; embedded '$'
+  is now valid.
+- valid_field() rejects iscntrl bytes (writes with control chars in
+  gecos/member fields now fail serialization).
+- lckpwdf path only for filenames under /etc/.
+- New [g]shadow files default to mode 0440 (was 0400) with the "shadow"
+  group's gid via getgrnam fallback.
 
 ## Repository Skill
 

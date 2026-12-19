@@ -4,8 +4,8 @@
 //! -b before, -t time, -u user/range, -C clear, -S set, -R chroot.
 
 use shadow_utils::{
-    getdef_ulong, getpwnam, getrange, process_root_flag, read_passwd, scan_opts, strftime_chrooted,
-    under_root, Ctx, OptSpec, PasswdEntry, DAY,
+    getdef_ulong, getpwnam, getrange, process_root_flag, read_passwd, strftime_chrooted,
+    under_root, Ctx, Getopt, OptSpec, PasswdEntry, DAY,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -130,7 +130,7 @@ fn main() -> std::process::ExitCode {
     let prog = ctx.prog.clone();
 
     let mut errbuf: Vec<u8> = Vec::new();
-    let root = match process_root_flag("-R", &argv, &prog, &mut errbuf) {
+    let root = match process_root_flag(SPECS, &argv, &prog, &argv0, &mut errbuf) {
         Ok(r) => r,
         Err(code) => {
             std::io::stderr().write_all(&errbuf).ok();
@@ -138,7 +138,7 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let scan = scan_opts(&argv[1..], SPECS, &argv0);
+    let mut g = Getopt::new(&argv[1..], SPECS, &argv0);
     let mut st = State {
         uflg: false,
         tflg: false,
@@ -153,10 +153,10 @@ fn main() -> std::process::ExitCode {
         inverse_seconds: 0,
     };
     let mut bad = false;
-    for (c, arg) in &scan.opts {
-        match *c {
+    for (c, arg) in &mut g {
+        match c {
             'b' => {
-                let a = arg.clone().unwrap_or_default();
+                let a = arg.unwrap_or_default();
                 match shadow_utils::getulong(&a) {
                     Some(v) => {
                         st.inverse_seconds = (v as i64).saturating_mul(DAY);
@@ -174,7 +174,7 @@ fn main() -> std::process::ExitCode {
             'R' => {}
             'S' => st.sflg = true,
             't' => {
-                let a = arg.clone().unwrap_or_default();
+                let a = arg.unwrap_or_default();
                 match shadow_utils::getulong(&a) {
                     Some(v) => {
                         st.seconds = (v as i64).saturating_mul(DAY);
@@ -188,7 +188,7 @@ fn main() -> std::process::ExitCode {
                 }
             }
             'u' => {
-                let a = arg.clone().unwrap_or_default();
+                let a = arg.unwrap_or_default();
                 let passwd_path = under_root(&root, "/etc/passwd");
                 st.uflg = true;
                 if let Some(pw) = getpwnam(&passwd_path, &a) {
@@ -218,10 +218,10 @@ fn main() -> std::process::ExitCode {
     if bad {
         usage(&mut ctx, 1);
     }
-    if !scan.operands.is_empty() {
+    if !g.operands.is_empty() {
         ctx.eprint(&format!(
             "{}: unexpected argument: {}\n",
-            prog, scan.operands[0]
+            prog, g.operands[0]
         ));
         usage(&mut ctx, 1);
     }

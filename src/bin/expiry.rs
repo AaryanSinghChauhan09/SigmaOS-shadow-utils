@@ -4,8 +4,8 @@
 //! status; `-f/--force` runs expire() which execs $PASSWD_PROGRAM.
 
 use shadow_utils::{
-    agecheck, basename, expire, get_my_pwent, getspnam, isexpired, scan_opts, Ctx, OptSpec,
-    E_SUCCESS, E_USAGE,
+    agecheck, basename, expire, get_my_pwent, getspnam, isexpired, Ctx, Getopt, OptSpec, E_SUCCESS,
+    E_USAGE,
 };
 use std::path::Path;
 
@@ -52,14 +52,14 @@ fn main() -> std::process::ExitCode {
     let prog = basename(&argv0);
     shadow_utils::sanitize_env();
 
-    let scan = scan_opts(&argv[1..], SPECS, &argv0);
+    let mut g = Getopt::new(&argv[1..], SPECS, &argv0);
     // getopt '?'/'!' already printed diagnostics; getopt_long returns -1
     // only at end — errors cause usage(E_USAGE) via default: case.
     let mut cflg = false;
     let mut fflg = false;
     let mut bad = false;
-    for (c, _arg) in &scan.opts {
-        match *c {
+    for (c, _arg) in &mut g {
+        match c {
             'c' => cflg = true,
             'f' => fflg = true,
             'h' => usage(&mut ctx, E_SUCCESS),
@@ -79,10 +79,10 @@ fn main() -> std::process::ExitCode {
         ));
         usage(&mut ctx, E_USAGE);
     }
-    if !scan.operands.is_empty() {
+    if !g.operands.is_empty() {
         ctx.eprint(&format!(
             "{}: unexpected argument: {}\n",
-            prog, scan.operands[0]
+            prog, g.operands[0]
         ));
         usage(&mut ctx, E_USAGE);
     }

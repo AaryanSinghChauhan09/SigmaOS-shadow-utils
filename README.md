@@ -17,12 +17,17 @@ Faithful Rust ports of the shadow-utils account tools:
 | `grpunconv` | shadow grpunconv(8) | move gshadow passwords back to /etc/group |
 | `id` | shadow id(1) | real/effective uid+gid, `-a` group set |
 | `groups` | shadow groups(1) | group membership for self or a named user |
+| `vipw` | shadow vipw(8) | lock+edit passwd/shadow/group/gshadow via $VISUAL/$EDITOR (`vigr` argv0 alias) |
 
-The inspection/write tools replicate shadow 4.13 parsing (sgetspent/
-sgetpwent/sgetgrent/sgetsgent), option handling (getopt_long incl.
-unique-prefix long options), `-R/--root` chroot semantics, login.defs
-lookups, the commonio lock/update/commit protocol, exit codes, and
-diagnostic text. `id`/`groups` replicate the glibc NSS files backend
+The inspection/write tools replicate Debian shadow 4.13+dfsg1
+(4ubuntu3.4) parsing (sgetspent/sgetpwent/sgetgrent/sgetsgent),
+option handling — including Debian's getopt-based process_root_flag
+that produces each getopt diagnostic twice (once per parse pass) —
+`-R/--root` chroot semantics (vipw performs a real chroot(2) so the
+editor subprocess sees chroot paths), login.defs lookups, the commonio
+lock/update/commit protocol, chkname numeric/hex/octal name rejection,
+0440 default modes for new [g]shadow files, exit codes, and diagnostic
+text. `id`/`groups` replicate the glibc NSS files backend
 (field-positional parsing, strtoul uid/gid rules, module-order lookup
 from nsswitch.conf) including nss-systemd's synthesized `root`/`nobody`
 and `root`/`nogroup` overflow identities.

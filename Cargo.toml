@@ -35,7 +35,7 @@ path = "src/bin/pwck.rs"
 
 [dependencies]
 chrono = "0.4"
-rustix = { version = "1", features = ["fs", "process", "thread"] }
+rustix = { version = "1", features = ["fs", "process", "thread", "termios"] }
 
 [workspace]
 [[bin]]
@@ -65,3 +65,7 @@ path = "src/bin/id.rs"
 [[bin]]
 name = "groups"
 path = "src/bin/groups.rs"
+
+[[bin]]
+name = "vipw"
+path = "src/bin/vipw.rs"

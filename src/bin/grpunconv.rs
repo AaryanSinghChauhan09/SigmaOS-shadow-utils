@@ -5,8 +5,7 @@
 
 use shadow_utils::{
     basename, commonio_lock, commonio_unlock, file_present, nscd_flush_cache, process_root_flag,
-    scan_opts, sssd_flush_cache, syslog_send, under_root, CommonioDb, Ctx, DbKind, OptSpec,
-    E_SUCCESS,
+    sssd_flush_cache, syslog_send, under_root, CommonioDb, Ctx, DbKind, Getopt, OptSpec, E_SUCCESS,
 };
 
 // grpunconv.c exit codes.
@@ -102,7 +101,7 @@ fn main() -> std::process::ExitCode {
     let prog = basename(&argv0);
 
     let mut errbuf: Vec<u8> = Vec::new();
-    let root = match process_root_flag("-R", &argv, &prog, &mut errbuf) {
+    let root = match process_root_flag(SPECS, &argv, &prog, &argv0, &mut errbuf) {
         Ok(r) => r,
         Err(code) => {
             use std::io::Write;
@@ -111,15 +110,15 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let scan = scan_opts(&argv[1..], SPECS, &argv0);
-    for (c, _arg) in &scan.opts {
-        match *c {
+    let mut g = Getopt::new(&argv[1..], SPECS, &argv0);
+    for (c, _arg) in &mut g {
+        match c {
             'h' => usage(&mut ctx, E_SUCCESS),
             'R' => {}
             _ => usage(&mut ctx, E_USAGE_LOCAL),
         }
     }
-    if !scan.operands.is_empty() {
+    if !g.operands.is_empty() {
         usage(&mut ctx, E_USAGE_LOCAL);
     }
 
@@ -143,6 +142,7 @@ fn main() -> std::process::ExitCode {
             setname: false,
             group_max_members: 0,
             file_stat: None,
+            nss_group_file: under_root(&root, "/etc/group"),
         },
         sgr: CommonioDb {
             kind: DbKind::Gshadow,
@@ -156,6 +156,7 @@ fn main() -> std::process::ExitCode {
             setname: false,
             group_max_members: 0,
             file_stat: None,
+            nss_group_file: under_root(&root, "/etc/group"),
         },
     };
 

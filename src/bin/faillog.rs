@@ -5,8 +5,8 @@
 //! -l set locktime, -t time filter, -u user/range, -R chroot.
 
 use shadow_utils::{
-    getpwnam, getrange, process_root_flag, read_passwd, scan_opts, strftime_chrooted, under_root,
-    Ctx, OptSpec, PasswdEntry, DAY, E_BAD_ARG, E_NOPERM, E_SUCCESS, E_USAGE,
+    getpwnam, getrange, process_root_flag, read_passwd, strftime_chrooted, under_root, Ctx, Getopt,
+    OptSpec, PasswdEntry, DAY, E_BAD_ARG, E_NOPERM, E_SUCCESS, E_USAGE,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -138,7 +138,7 @@ fn main() -> std::process::ExitCode {
 
     // process_root_flag runs before getopt and scans raw argv.
     let mut errbuf: Vec<u8> = Vec::new();
-    let root = match process_root_flag("-R", &argv, &prog, &mut errbuf) {
+    let root = match process_root_flag(SPECS, &argv, &prog, &argv0, &mut errbuf) {
         Ok(r) => r,
         Err(code) => {
             std::io::stderr().write_all(&errbuf).ok();
@@ -146,7 +146,7 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let scan = scan_opts(&argv[1..], SPECS, &argv0);
+    let mut g = Getopt::new(&argv[1..], SPECS, &argv0);
     let mut st = State {
         aflg: false,
         tflg: false,
@@ -164,12 +164,12 @@ fn main() -> std::process::ExitCode {
         errors: false,
     };
     let mut bad = false;
-    for (c, arg) in &scan.opts {
-        match *c {
+    for (c, arg) in &mut g {
+        match c {
             'a' => st.aflg = true,
             'h' => usage(&mut ctx, E_SUCCESS),
             'l' => {
-                let a = arg.clone().unwrap_or_default();
+                let a = arg.unwrap_or_default();
                 match shadow_utils::getlong(&a) {
                     Some(v) => {
                         st.fail_locktime = v;
@@ -183,7 +183,7 @@ fn main() -> std::process::ExitCode {
                 }
             }
             'm' => {
-                let a = arg.clone().unwrap_or_default();
+                let a = arg.unwrap_or_default();
                 let ok = match shadow_utils::getlong(&a) {
                     Some(v) => {
                         // (long)(short)v == v check
@@ -207,7 +207,7 @@ fn main() -> std::process::ExitCode {
             'r' => st.rflg = true,
             'R' => {} // no-op, handled in process_root_flag
             't' => {
-                let a = arg.clone().unwrap_or_default();
+                let a = arg.unwrap_or_default();
                 match shadow_utils::getlong(&a) {
                     Some(v) => {
                         st.seconds = v.saturating_mul(DAY);
@@ -221,7 +221,7 @@ fn main() -> std::process::ExitCode {
                 }
             }
             'u' => {
-                let a = arg.clone().unwrap_or_default();
+                let a = arg.unwrap_or_default();
                 let passwd_path = under_root(&root, "/etc/passwd");
                 st.uflg = true;
                 if let Some(pw) = getpwnam(&passwd_path, &a) {
@@ -251,10 +251,10 @@ fn main() -> std::process::ExitCode {
     if bad {
         usage(&mut ctx, E_USAGE);
     }
-    if !scan.operands.is_empty() {
+    if !g.operands.is_empty() {
         ctx.eprint(&format!(
             "{}: unexpected argument: {}\n",
-            prog, scan.operands[0]
+            prog, g.operands[0]
         ));
         usage(&mut ctx, 1); // EXIT_FAILURE
     }

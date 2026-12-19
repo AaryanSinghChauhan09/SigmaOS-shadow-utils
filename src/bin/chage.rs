@@ -6,7 +6,7 @@
 //! other flags" conflict check. Write modes are out of scope.
 
 use shadow_utils::{
-    getlong, getpwnam, getspnam, process_root_flag, scan_opts, under_root, Ctx, OptSpec, E_NOPERM,
+    getlong, getpwnam, getspnam, process_root_flag, under_root, Ctx, Getopt, OptSpec, E_NOPERM,
     E_SHADOW_NOTFOUND, E_USAGE,
 };
 use std::fs::File;
@@ -118,7 +118,7 @@ fn main() -> std::process::ExitCode {
     let amroot = ruid == 0;
 
     let mut errbuf: Vec<u8> = Vec::new();
-    let root = match process_root_flag("-R", &argv, &prog, &mut errbuf) {
+    let root = match process_root_flag(SPECS, &argv, &prog, &argv0, &mut errbuf) {
         Ok(r) => r,
         Err(code) => {
             std::io::stderr().write_all(&errbuf).ok();
@@ -138,11 +138,11 @@ fn main() -> std::process::ExitCode {
     };
     let (mut dflg, mut eflg2, mut iflg, mut iflg2, mut lflg, mut mflg, mut mflg2, mut wflg2) =
         (false, false, false, false, false, false, false, false);
-    let scan = scan_opts(&argv[1..], SPECS, &argv0);
+    let mut g = Getopt::new(&argv[1..], SPECS, &argv0);
     let mut bad = false;
-    for (c, arg) in &scan.opts {
-        let a = arg.clone().unwrap_or_default();
-        match *c {
+    for (c, arg) in &mut g {
+        let a = arg.unwrap_or_default();
+        match c {
             'd' => {
                 dflg = true;
                 f.lstchgdate = strtoday_pub(&a);
@@ -196,7 +196,7 @@ fn main() -> std::process::ExitCode {
         usage(&mut ctx, E_USAGE);
     }
     // check_flags: exactly one operand, then the -l conflict check.
-    if scan.operands.len() != 1 {
+    if g.operands.len() != 1 {
         usage(&mut ctx, E_USAGE);
     }
     if lflg && (mflg || mflg2 || dflg || wflg2 || iflg2 || eflg2) {
@@ -236,7 +236,7 @@ fn main() -> std::process::ExitCode {
         std::process::exit(E_NOPERM);
     }
 
-    let user = &scan.operands[0];
+    let user = &g.operands[0];
     let Some(pw) = getpwnam(&passwd_path, user) else {
         ctx.eprint(&format!(
             "{}: user '{}' does not exist in {}\n",
