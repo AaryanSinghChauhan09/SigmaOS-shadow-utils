@@ -1081,8 +1081,15 @@ impl Ctx {
     pub fn print_bytes(&mut self, b: &[u8]) {
         self.out.extend_from_slice(b);
     }
+    /// C stderr is unbuffered: diagnostics appear at their program
+    /// point, ahead of the block-buffered stdout dump on merged
+    /// captures. Write through immediately (the err buffer stays for
+    /// API compatibility but is unused).
     pub fn eprint(&mut self, s: &str) {
-        self.err.extend_from_slice(s.as_bytes());
+        use std::io::Write;
+        let mut se = std::io::stderr().lock();
+        let _ = se.write_all(s.as_bytes());
+        let _ = se.flush();
     }
     /// Flush both streams, draining the buffers (C stdio flush empties
     /// the buffer). stderr is unbuffered in C while stdout is
@@ -1396,6 +1403,16 @@ pub fn getdef_ulong(item: &str, login_defs: &Path, dflt: u64) -> u64 {
 }
 
 fn getdef_ulong_impl(item: &str, login_defs: &Path, dflt: u64) -> u64 {
+    // -K overrides replace the file value (putdef_str).
+    if let Some(v) = gdef_override(item) {
+        return match getulong_pub(&v) {
+            Some(n) => n,
+            None => {
+                eprint!("configuration error - cannot parse {} value: '{}'", item, v);
+                dflt
+            }
+        };
+    }
     let Ok(data) = fs::read(login_defs) else {
         return dflt;
     };
@@ -1478,6 +1495,9 @@ pub fn getdef_num(item: &str, login_defs: &Path, dflt: i64) -> i64 {
 /// value = text after name+whitespace with leading [ \t"'] stripped and
 /// cut at the first '"'.
 fn def_value(item: &str, login_defs: &Path) -> Option<String> {
+    if let Some(v) = gdef_override(item) {
+        return Some(v);
+    }
     let data = fs::read(login_defs).ok()?;
     let mut found: Option<String> = None;
     for raw in data.split(|&b| b == b'\n') {
@@ -2350,7 +2370,14 @@ fn parse_lock_pid(buf: &[u8]) -> Option<i32> {
 /// do_lock_file(): create `file` (0600) containing "pid\0", hardlink it
 /// to `lock`, verify link count == 2, remove `file`. On existing lock,
 /// validate/remove stale locks. Diagnostics go to stderr (shadow_logfd).
-fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
+fn do_lock_file(
+    file: &str,
+    lock: &str,
+    disp_file: &str,
+    disp_lock: &str,
+    log: bool,
+    prog: &str,
+) -> bool {
     let pidstr = format!("{}\0", std::process::id());
     // open(file, O_CREAT|O_TRUNC|O_WRONLY, 0600)
     let mut f = match OpenOptions::new()
@@ -2364,7 +2391,7 @@ fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
         Err(e) => {
             set_last_err(&e);
             if log {
-                eprintln!("{}: {}: {}", prog, file, io_err_text(&e));
+                eprintln!("{}: {}: {}", prog, disp_file, io_err_text(&e));
             }
             return false;
         }
@@ -2372,7 +2399,7 @@ fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
     use std::io::Write;
     if f.write_all(pidstr.as_bytes()).is_err() || f.sync_all().is_err() {
         if log {
-            eprintln!("{}: {} file write error", prog, file);
+            eprintln!("{}: {} file write error", prog, disp_file);
         }
         drop(f);
         let _ = fs::remove_file(file);
@@ -2381,7 +2408,7 @@ fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
     drop(f);
 
     if fs::hard_link(file, lock).is_ok() {
-        let ok = check_link_count(file, log, prog);
+        let ok = check_link_count(file, disp_file, log, prog);
         let _ = fs::remove_file(file);
         return ok;
     }
@@ -2396,7 +2423,7 @@ fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
         Err(e) => {
             set_last_err(&e);
             if log {
-                eprintln!("{}: {}: {}", prog, lock, io_err_text(&e));
+                eprintln!("{}: {}: {}", prog, disp_lock, io_err_text(&e));
             }
             let _ = fs::remove_file(file);
             return false;
@@ -2404,7 +2431,7 @@ fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
     };
     if n == 0 {
         if log {
-            eprintln!("{}: existing lock file {} without a PID", prog, lock);
+            eprintln!("{}: existing lock file {} without a PID", prog, disp_lock);
         }
         let _ = fs::remove_file(file);
         return false;
@@ -2414,7 +2441,7 @@ fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
         if log {
             eprintln!(
                 "{}: existing lock file {} with an invalid PID '{}'",
-                prog, lock, shown
+                prog, disp_lock, shown
             );
         }
         let _ = fs::remove_file(file);
@@ -2422,23 +2449,23 @@ fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
     };
     if pid_alive(pid) {
         if log {
-            eprintln!("{}: lock {} already used by PID {}", prog, lock, pid);
+            eprintln!("{}: lock {} already used by PID {}", prog, disp_lock, pid);
         }
         let _ = fs::remove_file(file);
         return false;
     }
     if fs::remove_file(lock).is_err() {
         if log {
-            eprintln!("{}: cannot get lock {}", prog, lock);
+            eprintln!("{}: cannot get lock {}", prog, disp_lock);
         }
         let _ = fs::remove_file(file);
         return false;
     }
     let ok = if fs::hard_link(file, lock).is_ok() {
-        check_link_count(file, log, prog)
+        check_link_count(file, disp_file, log, prog)
     } else {
         if log {
-            eprintln!("{}: cannot get lock {}", prog, lock);
+            eprintln!("{}: cannot get lock {}", prog, disp_lock);
         }
         false
     };
@@ -2447,7 +2474,7 @@ fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
 }
 
 /// check_link_count(): temp file must have exactly 2 links.
-fn check_link_count(file: &str, log: bool, prog: &str) -> bool {
+fn check_link_count(file: &str, disp_file: &str, log: bool, prog: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     match fs::metadata(file) {
         Ok(md) if md.nlink() == 2 => true,
@@ -2456,7 +2483,7 @@ fn check_link_count(file: &str, log: bool, prog: &str) -> bool {
                 eprintln!(
                     "{}: {}: lock file already used (nlink: {})",
                     prog,
-                    file,
+                    disp_file,
                     md.nlink()
                 );
             }
@@ -2464,7 +2491,12 @@ fn check_link_count(file: &str, log: bool, prog: &str) -> bool {
         }
         Err(e) => {
             if log {
-                eprintln!("{}: {} file stat error: {}", prog, file, io_err_text(&e));
+                eprintln!(
+                    "{}: {} file stat error: {}",
+                    prog,
+                    disp_file,
+                    io_err_text(&e)
+                );
             }
             false
         }
@@ -2557,7 +2589,11 @@ fn lock_nowait_inner(db: &mut CommonioDb, log: bool, prog: &str) -> bool {
     }
     let file = format!("{}.{}", db.path.display(), std::process::id());
     let lock = format!("{}.lock", db.path.display());
-    if do_lock_file(&file, &lock, log, prog) {
+    // Diagnostics use the logical dbname (db->filename), file ops the
+    // resolved path — inside a real chroot they coincide.
+    let disp_file = format!("{}.{}", db.filename, std::process::id());
+    let disp_lock = format!("{}.lock", db.filename);
+    if do_lock_file(&file, &lock, &disp_file, &disp_lock, log, prog) {
         db.locked = true;
         LOCK_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return true;
@@ -3314,7 +3350,7 @@ pub fn read_nss_group(path: &Path) -> Vec<GrpEntry> {
 /// (`db: mod1 mod2 ...`). Missing file or missing db line → ["files"],
 /// matching glibc's default.
 fn nss_modules(db: &str) -> Vec<String> {
-    let Ok(conf) = fs::read_to_string("/etc/nsswitch.conf") else {
+    let Ok(conf) = fs::read_to_string(nss_file("/etc/nsswitch.conf")) else {
         return vec!["files".to_string()];
     };
     for line in conf.lines() {
@@ -3414,14 +3450,14 @@ pub fn nss_getpwnam(name: &str) -> Option<PasswdEntry> {
     for m in nss_modules("passwd") {
         match m.as_str() {
             "files" => {
-                if let Some(e) = read_nss_passwd(Path::new("/etc/passwd"))
+                if let Some(e) = read_nss_passwd(&nss_file("/etc/passwd"))
                     .into_iter()
                     .find(|e| e.name == name)
                 {
                     return Some(e);
                 }
             }
-            "systemd" => {
+            "systemd" if !nss_rooted() => {
                 if let Some(e) = nss_systemd_synth_passwd(Some(name), None) {
                     return Some(e);
                 }
@@ -3437,14 +3473,14 @@ pub fn nss_getpwuid(uid: u32) -> Option<PasswdEntry> {
     for m in nss_modules("passwd") {
         match m.as_str() {
             "files" => {
-                if let Some(e) = read_nss_passwd(Path::new("/etc/passwd"))
+                if let Some(e) = read_nss_passwd(&nss_file("/etc/passwd"))
                     .into_iter()
                     .find(|e| e.uid == uid)
                 {
                     return Some(e);
                 }
             }
-            "systemd" => {
+            "systemd" if !nss_rooted() => {
                 if let Some(e) = nss_systemd_synth_passwd(None, Some(uid)) {
                     return Some(e);
                 }
@@ -3460,14 +3496,14 @@ pub fn nss_getgrnam(name: &str) -> Option<GrpEntry> {
     for m in nss_modules("group") {
         match m.as_str() {
             "files" => {
-                if let Some(e) = read_nss_group(Path::new("/etc/group"))
+                if let Some(e) = read_nss_group(&nss_file("/etc/group"))
                     .into_iter()
                     .find(|e| e.name == name)
                 {
                     return Some(e);
                 }
             }
-            "systemd" => {
+            "systemd" if !nss_rooted() => {
                 if let Some(e) = nss_systemd_synth_group(Some(name), None) {
                     return Some(e);
                 }
@@ -3483,14 +3519,14 @@ pub fn nss_getgrgid(gid: u32) -> Option<GrpEntry> {
     for m in nss_modules("group") {
         match m.as_str() {
             "files" => {
-                if let Some(e) = read_nss_group(Path::new("/etc/group"))
+                if let Some(e) = read_nss_group(&nss_file("/etc/group"))
                     .into_iter()
                     .find(|e| e.gid == gid)
                 {
                     return Some(e);
                 }
             }
-            "systemd" => {
+            "systemd" if !nss_rooted() => {
                 if let Some(e) = nss_systemd_synth_group(None, Some(gid)) {
                     return Some(e);
                 }
@@ -3506,7 +3542,7 @@ pub fn nss_getgrgid(gid: u32) -> Option<GrpEntry> {
 /// contribute nothing. File order preserved.
 pub fn nss_getgrent_all() -> Vec<GrpEntry> {
     if nss_modules("group").iter().any(|m| m == "files") {
-        read_nss_group(Path::new("/etc/group"))
+        read_nss_group(&nss_file("/etc/group"))
     } else {
         Vec::new()
     }
@@ -3526,4 +3562,507 @@ pub fn my_euid() -> u32 {
 
 pub fn my_egid() -> u32 {
     rustix::process::getegid().as_raw()
+}
+
+// ---------------------------------------------------------------------------
+// -R chroot: NSS path resolution (real tools chroot; emulation prefixes)
+// ---------------------------------------------------------------------------
+
+/// When set (by -R/--root), NSS files-backend paths resolve under this
+/// directory — matching the real tools' chroot(2) where getpwnam & co.
+/// read <root>/etc/passwd, <root>/etc/group, <root>/etc/nsswitch.conf.
+static NSS_ROOT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_nss_root(root: Option<String>) {
+    *NSS_ROOT.lock().unwrap() = root;
+}
+
+fn nss_rooted() -> bool {
+    NSS_ROOT.lock().unwrap().is_some()
+}
+
+/// Resolve an absolute /etc path for NSS file access under -R.
+fn nss_file(abs: &str) -> PathBuf {
+    match &*NSS_ROOT.lock().unwrap() {
+        Some(r) => PathBuf::from(format!("{}/{}", r, abs.trim_start_matches('/'))),
+        None => PathBuf::from(abs),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// syslog — shared SYSLOG() formatter (OPENLOG prog, LOG_PID, LOG_AUTHPRIV)
+// ---------------------------------------------------------------------------
+
+fn syslog_hostname() -> String {
+    if let Ok(h) = fs::read_to_string("/proc/sys/kernel/hostname") {
+        let h = h.trim_end_matches(['\n', '\r']);
+        if !h.is_empty() {
+            return h.to_string();
+        }
+    }
+    "localhost".into()
+}
+
+/// syslog(LOG_x | LOG_AUTHPRIV, fmt) with LOG_PID — the datagram shape
+/// glibc emits: "<PRI>Mon DD HH:MM:SS host prog[pid]: msg".
+pub fn syslog_fmt(prog: &str, sev: u8, msg: &str) {
+    let pri = (52u8 << 3) | sev;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let ts = strftime_local(now, "%b %e %H:%M:%S");
+    syslog_send(&format!(
+        "<{}>{} {} {}[{}]: {}",
+        pri,
+        ts,
+        syslog_hostname(),
+        prog,
+        std::process::id(),
+        msg
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// process_prefix_flag — libmisc/prefix_flag.c (--prefix/-P parallel tree)
+// ---------------------------------------------------------------------------
+
+/// Database file paths rewritten by --prefix (libmisc/prefix_flag.c).
+/// Strings keep the C snprintf("%s/%s") shape, i.e. a doubled slash
+/// ("/pre//etc/group") — that exact text is dbname() in diagnostics.
+#[derive(Clone)]
+pub struct PrefixPaths {
+    pub dir: String,
+    pub passwd: String,
+    pub group: String,
+    pub shadow: String,
+    pub gshadow: String,
+    pub login_defs: String,
+    pub subuid: String,
+    pub subgid: String,
+}
+
+static PREFIX_PATHS: std::sync::Mutex<Option<PrefixPaths>> = std::sync::Mutex::new(None);
+
+pub fn prefix_paths() -> Option<PrefixPaths> {
+    PREFIX_PATHS.lock().unwrap().clone()
+}
+
+fn prefix_join(prefix: &str, abs_file: &str) -> String {
+    format!("{}/{}", prefix, abs_file)
+}
+
+/// process_prefix_flag(argc, argv, sopts, lopts): a getopt pass that
+/// collects the -P/--prefix argument (printing every diagnostic like the
+/// other pre-passes), validates it, and installs the parallel-tree db
+/// paths. Returns "" when unset or "/" (matching the C return used for
+/// nothing observable in the ported tools).
+pub fn process_prefix_flag(args: &[String], specs: &[OptSpec], prog: &str) -> String {
+    // shortopt(lopts, "prefix"): the short char bound to long "prefix".
+    let Some(pshort) = specs.iter().find(|s| s.long == "prefix").map(|s| s.short) else {
+        eprintln!("{}: shortopt: ENOENT", basename(prog));
+        std::process::exit(1);
+    };
+    let mut g = Getopt::new(args, specs, prog);
+    // shadowlog progname is the basename; getopt diagnostics still use argv[0].
+    let disp = basename(prog);
+    let mut prefix: Option<String> = None;
+    for (c, arg) in &mut g {
+        if c == pshort {
+            if prefix.is_some() {
+                eprintln!("{}: multiple --prefix options", disp);
+                std::process::exit(E_BAD_ARG);
+            }
+            prefix = arg;
+        }
+    }
+    let Some(p) = prefix else {
+        return String::new();
+    };
+    if p.is_empty() || p == "/" {
+        return String::new();
+    }
+    if !p.starts_with('/') {
+        eprintln!("{}: prefix must be an absolute path", disp);
+        std::process::exit(E_BAD_ARG);
+    }
+    *PREFIX_PATHS.lock().unwrap() = Some(PrefixPaths {
+        dir: p.clone(),
+        passwd: prefix_join(&p, "/etc/passwd"),
+        group: prefix_join(&p, "/etc/group"),
+        shadow: prefix_join(&p, "/etc/shadow"),
+        gshadow: prefix_join(&p, "/etc/gshadow"),
+        login_defs: prefix_join(&p, "/etc/login.defs"),
+        subuid: prefix_join(&p, "/etc/subuid"),
+        subgid: prefix_join(&p, "/etc/subgid"),
+    });
+    p
+}
+
+/// The effective absolute db path for a passwd/group/shadow/gshadow kind
+/// under --prefix: prefix//etc/<file>. `root` (-R) still applies on top —
+/// the real tools chroot first, so the prefixed path resolves inside it.
+pub fn prefixed_db_path(root: &Option<String>, abs_file: &str) -> (String, PathBuf) {
+    if let Some(pp) = prefix_paths() {
+        let name = prefix_join(&pp.dir, abs_file);
+        (name.clone(), under_root(root, &name))
+    } else {
+        (abs_file.to_string(), under_root(root, abs_file))
+    }
+}
+
+/// login.defs path honouring --prefix and -R.
+pub fn login_defs_path(root: &Option<String>) -> PathBuf {
+    if let Some(pp) = prefix_paths() {
+        under_root(root, &pp.login_defs)
+    } else {
+        under_root(root, "/etc/login.defs")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prefix_get* lookups — libmisc/prefix_flag.c
+// ---------------------------------------------------------------------------
+
+/// prefix_getgrnam(): with --prefix, fgetgrent() over the prefixed group
+/// file; otherwise getgrnam() (NSS).
+pub fn prefix_getgrnam(name: &str, root: &Option<String>) -> Option<GrpEntry> {
+    if let Some(pp) = prefix_paths() {
+        let p = under_root(root, &pp.group);
+        return read_nss_group(&p).into_iter().find(|g| g.name == name);
+    }
+    nss_getgrnam(name)
+}
+
+/// prefix_getgrgid().
+pub fn prefix_getgrgid(gid: u32, root: &Option<String>) -> Option<GrpEntry> {
+    if let Some(pp) = prefix_paths() {
+        let p = under_root(root, &pp.group);
+        return read_nss_group(&p).into_iter().find(|g| g.gid == gid);
+    }
+    nss_getgrgid(gid)
+}
+
+/// prefix_getpwnam().
+pub fn prefix_getpwnam(name: &str, root: &Option<String>) -> Option<PasswdEntry> {
+    if let Some(pp) = prefix_paths() {
+        let p = under_root(root, &pp.passwd);
+        return read_nss_passwd(&p).into_iter().find(|e| e.name == name);
+    }
+    nss_getpwnam(name)
+}
+
+/// prefix_getpwent() full iteration: with --prefix, fgetpwent() over the
+/// prefixed passwd file; otherwise getpwent() — the files module's
+/// enumeration (systemd synthesizes lookups only, matching
+/// nss_getgrent_all).
+pub fn prefix_getpwent_all(root: &Option<String>) -> Vec<PasswdEntry> {
+    if let Some(pp) = prefix_paths() {
+        let p = under_root(root, &pp.passwd);
+        return read_nss_passwd(&p);
+    }
+    if nss_modules("passwd").iter().any(|m| m == "files") {
+        read_nss_passwd(&nss_file("/etc/passwd"))
+    } else {
+        Vec::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// get_gid — lib/get_gid.c
+// ---------------------------------------------------------------------------
+
+/// strtoll(s, &end, 10): leading isspace skipped, optional sign, digits,
+/// whole string must be consumed, result must fit gid_t (u32).
+pub fn get_gid(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && (b[i] as char).is_whitespace() {
+        i += 1;
+    }
+    let neg = i < b.len() && b[i] == b'-';
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let ds = i;
+    let mut val: i128 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        val = val * 10 + (b[i] - b'0') as i128;
+        if val > i64::MAX as i128 {
+            return None; // ERANGE
+        }
+        i += 1;
+    }
+    if i == ds || i != b.len() {
+        return None;
+    }
+    if neg {
+        val = -val;
+    }
+    // val != (gid_t)val  →  must be in [0, u32::MAX]
+    if val < 0 || val > u32::MAX as i128 {
+        return None;
+    }
+    Some(val as u32)
+}
+
+// ---------------------------------------------------------------------------
+// -K KEY=VALUE overrides — lib/getdef.c putdef_str
+// ---------------------------------------------------------------------------
+
+/// def_table keys (lib/getdef.c): the only names putdef_str accepts.
+const KNOWN_DEF_KEYS: &[&str] = &[
+    "CHFN_RESTRICT",
+    "CONSOLE_GROUPS",
+    "CONSOLE",
+    "CREATE_HOME",
+    "DEFAULT_HOME",
+    "ENCRYPT_METHOD",
+    "ENV_PATH",
+    "ENV_SUPATH",
+    "ERASECHAR",
+    "FAILLOG_ENAB",
+    "FAKE_SHELL",
+    "FTMP_FILE",
+    "GID_MAX",
+    "GID_MIN",
+    "HOME_MODE",
+    "HUSHLOGIN_FILE",
+    "KILLCHAR",
+    "LASTLOG_UID_MAX",
+    "LOGIN_RETRIES",
+    "LOGIN_TIMEOUT",
+    "LOG_OK_LOGINS",
+    "LOG_UNKFAIL_ENAB",
+    "MAIL_DIR",
+    "MAIL_FILE",
+    "MAX_MEMBERS_PER_GROUP",
+    "MD5_CRYPT_ENAB",
+    "NONEXISTENT",
+    "PASS_MAX_DAYS",
+    "PASS_MIN_DAYS",
+    "PASS_WARN_AGE",
+    "SHA_CRYPT_MAX_ROUNDS",
+    "SHA_CRYPT_MIN_ROUNDS",
+    "BCRYPT_MAX_ROUNDS",
+    "BCRYPT_MIN_ROUNDS",
+    "YESCRYPT_COST_FACTOR",
+    "SUB_GID_COUNT",
+    "SUB_GID_MAX",
+    "SUB_GID_MIN",
+    "SUB_UID_COUNT",
+    "SUB_UID_MAX",
+    "SUB_UID_MIN",
+    "SULOG_FILE",
+    "SU_NAME",
+    "SYS_GID_MAX",
+    "SYS_GID_MIN",
+    "SYS_UID_MAX",
+    "SYS_UID_MIN",
+    "TTYGROUP",
+    "TTYPERM",
+    "TTYTYPE_FILE",
+    "UID_MAX",
+    "UID_MIN",
+    "UMASK",
+    "USERDEL_CMD",
+    "USERGROUPS_ENAB",
+    "SYSLOG_SG_ENAB",
+    "SYSLOG_SU_ENAB",
+    "TCB_AUTH_GROUP",
+    "TCB_SYMLINKS",
+    "USE_TCB",
+    "FORCE_SHADOW",
+    "GRANT_AUX_GROUP_SUBIDS",
+    "PREVENT_NO_AUTH",
+];
+
+static GDEF_OVERRIDES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// putdef_str(name, value): -K overrides. Unknown names print the
+/// def_find diagnostics (stderr + LOG_CRIT syslog) and return false.
+pub fn putdef_str(name: &str, value: &str, prog: &str) -> bool {
+    if !KNOWN_DEF_KEYS.contains(&name) {
+        eprintln!(
+            "configuration error - unknown item '{}' (notify administrator)",
+            name
+        );
+        syslog_fmt(prog, 2, &format!("unknown configuration item `{}'", name));
+        return false;
+    }
+    let mut ov = GDEF_OVERRIDES.lock().unwrap();
+    if let Some(e) = ov.iter_mut().find(|(k, _)| k == name) {
+        e.1 = value.to_string();
+    } else {
+        ov.push((name.to_string(), value.to_string()));
+    }
+    true
+}
+
+/// -K override wins over the login.defs file value (putdef_str replaces
+/// d->value after def_load).
+fn gdef_override(item: &str) -> Option<String> {
+    GDEF_OVERRIDES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k == item)
+        .map(|(_, v)| v.clone())
+}
+
+// ---------------------------------------------------------------------------
+// find_new_gid — libmisc/find_new_gid.c
+// ---------------------------------------------------------------------------
+
+/// get_ranges() + search loop of find_new_gid(). `gr_db` is the locked
+/// group commonio db (gr_rewind/gr_next iterate its parsed entries);
+/// `gid_exists` is prefix_getgrgid().is_some(). gid_t is u32 — all
+/// arithmetic wraps exactly like C.
+pub fn find_new_gid(
+    sys_group: bool,
+    preferred: Option<u32>,
+    gr_db: &CommonioDb,
+    gid_exists: &dyn Fn(u32) -> bool,
+    login_defs: &Path,
+    prog: &str,
+    ctx: &mut Ctx,
+) -> Option<u32> {
+    // get_ranges()
+    let (gid_min, gid_max, preferred_min): (u32, u32, u32) = if sys_group {
+        let min_id = getdef_ulong("SYS_GID_MIN", login_defs, 101) as u32;
+        let gid_def_max = (getdef_ulong("GID_MIN", login_defs, 1000) as u32).wrapping_sub(1);
+        let max_id = getdef_ulong("SYS_GID_MAX", login_defs, gid_def_max as u64) as u32;
+        if max_id < min_id {
+            ctx.eprint(&format!(
+                "{}: Invalid configuration: SYS_GID_MIN ({}), GID_MIN ({}), SYS_GID_MAX ({})\n",
+                prog,
+                min_id,
+                getdef_ulong("GID_MIN", login_defs, 1000),
+                max_id
+            ));
+            return None;
+        }
+        let min_id = if min_id == 0 { 1 } else { min_id };
+        (min_id, max_id, 1u32)
+    } else {
+        let min_id = getdef_ulong("GID_MIN", login_defs, 1000) as u32;
+        let max_id = getdef_ulong("GID_MAX", login_defs, 60000) as u32;
+        if max_id < min_id {
+            ctx.eprint(&format!(
+                "{}: Invalid configuration: GID_MIN ({}), GID_MAX ({})\n",
+                prog, min_id, max_id
+            ));
+            return None;
+        }
+        (min_id, max_id, min_id)
+    };
+
+    // check_gid(): 0 available, 1 EEXIST, 2 ERANGE. The only other
+    // possible result in C comes from getgrgid() errors, which
+    // prefix_getgrgid cannot produce — the nospam diagnostics are
+    // therefore unreachable and omitted.
+    let in_use = |gid: u32, lo: u32, hi: u32, used_map: Option<&[bool]>| -> i32 {
+        if gid < lo || gid > hi {
+            return 2;
+        }
+        if let Some(m) = used_map {
+            if m[gid as usize] {
+                return 1;
+            }
+        }
+        if gid_exists(gid) {
+            return 1;
+        }
+        0
+    };
+
+    // preferred_gid path.
+    if let Some(pg) = preferred {
+        match in_use(pg, preferred_min, gid_max, None) {
+            0 => {
+                // gr_locate_gid(): not already queued in the db.
+                let queued = gr_db
+                    .entries
+                    .iter()
+                    .filter_map(|e| e.gr.as_ref())
+                    .any(|g| g.gid == pg);
+                if !queued {
+                    return Some(pg);
+                }
+            }
+            1 | 2 => {}
+            _ => {
+                ctx.eprint(&format!(
+                    "{}: Encountered error attempting to use preferred GID: {}\n",
+                    prog,
+                    last_err()
+                ));
+                return None;
+            }
+        }
+    }
+
+    // gr_rewind/gr_next() scan: used-gid bitmap plus lowest/highest
+    // candidate tracking (wrapping gid_t arithmetic like C).
+    let mut used_gids = vec![false; gid_max as usize + 1];
+    let mut highest_found = gid_min;
+    let mut lowest_found = gid_max;
+    for e in &gr_db.entries {
+        let Some(g) = &e.gr else { continue };
+        let gid = g.gid;
+        if gid <= lowest_found && gid >= gid_min {
+            lowest_found = gid.wrapping_sub(1);
+        }
+        if gid >= highest_found && gid <= gid_max {
+            highest_found = gid.wrapping_add(1);
+        }
+        if gid >= gid_min && gid <= gid_max {
+            used_gids[gid as usize] = true;
+        }
+    }
+
+    // Exact C loop shapes (`for (id = x; id >=/>= bound; id-/+`)
+    // including unsigned wrap semantics.
+    if sys_group {
+        if lowest_found < gid_min {
+            lowest_found = gid_max;
+        }
+        let mut id = lowest_found;
+        while id >= gid_min {
+            if in_use(id, gid_min, gid_max, Some(&used_gids)) == 0 {
+                return Some(id);
+            }
+            id = id.wrapping_sub(1);
+        }
+        if lowest_found != gid_max {
+            let mut id = gid_max;
+            while id >= gid_min {
+                if in_use(id, gid_min, gid_max, Some(&used_gids)) == 0 {
+                    return Some(id);
+                }
+                id = id.wrapping_sub(1);
+            }
+        }
+    } else {
+        if highest_found > gid_max {
+            highest_found = gid_min;
+        }
+        let mut id = highest_found;
+        while id <= gid_max {
+            if in_use(id, gid_min, gid_max, Some(&used_gids)) == 0 {
+                return Some(id);
+            }
+            id = id.wrapping_add(1);
+        }
+        if highest_found != gid_min {
+            let mut id = gid_min;
+            while id <= gid_max {
+                if in_use(id, gid_min, gid_max, Some(&used_gids)) == 0 {
+                    return Some(id);
+                }
+                id = id.wrapping_add(1);
+            }
+        }
+    }
+    None
 }

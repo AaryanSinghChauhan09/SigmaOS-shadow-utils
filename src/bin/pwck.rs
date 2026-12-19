@@ -98,7 +98,7 @@ fn hostname() -> String {
 /// SYSLOG(): OPENLOG("pwck", LOG_PID, LOG_AUTHPRIV) — glibc syslog()
 /// datagram format <PRI>ts host ident[pid]: msg, LOG_AUTHPRIV == LOG_AUTH.
 fn syslog_msg(sev: u8, prog: &str, msg: &str) {
-    let pri = (4u8 << 3) | sev;
+    let pri = (52u8 << 3) | sev;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

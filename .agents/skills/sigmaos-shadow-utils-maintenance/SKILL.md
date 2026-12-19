@@ -1,6 +1,6 @@
 ---
 name: sigmaos-shadow-utils-maintenance
-description: Maintain SigmaOS-shadow-utils (system): shadow-utils tools: nologin, expiry, faillog, lastlog, chage -l, pwck, grpck, pwconv/pwunconv, grpconv/grpunconv, id, groups — faithful ports of shadow 4.13 semantics
+description: Maintain SigmaOS-shadow-utils (system): shadow-utils tools: nologin, expiry, faillog, lastlog, chage -l, pwck, grpck, pwconv/pwunconv, grpconv/grpunconv, id, groups, vipw/vigr — faithful ports of shadow 4.13 semantics
 ---
 
 # SigmaOS-shadow-utils Maintenance & Parity Skill
@@ -12,17 +12,17 @@ Use this skill whenever modifying `SigmaOS-shadow-utils` code, manifests, tests,
 - **Component:** `SigmaOS-shadow-utils` · **Version:** `0.1.0` · **Category:** `system` · **Maturity:** `Implemented`
 - **Primary Language:** `Rust` · **Source Files:** 15 (8295 non-empty LOC) · **Dedicated Test Files:** 0
 - **Rust Safety Guard (`#![forbid(unsafe_code)]`):** Yes
-- **Provides:** `sigmaos-nologin`, `sigmaos-expiry`, `sigmaos-faillog`, `sigmaos-lastlog`, `nologin`, `expiry`, `faillog`, `lastlog`, `sigmaos-chage`, `chage`, `pwck`, `grpck`, `pwconv`, `pwunconv`, `grpconv`, `grpunconv`, `id`, `groups`
+- **Provides:** `sigmaos-nologin`, `sigmaos-expiry`, `sigmaos-faillog`, `sigmaos-lastlog`, `nologin`, `vipw`, `vigr`, `expiry`, `faillog`, `lastlog`, `sigmaos-chage`, `chage`, `pwck`, `grpck`, `pwconv`, `pwunconv`, `grpconv`, `grpunconv`, `id`, `groups`
 - **Depends On:** None declared
-- **Test Evidence:** cargo test + 526 differential cases vs shadow 4.13 (byte-identical stdout/stderr/rc and resulting database file bytes; NSS tools verified under user+mount namespaces with fixture /etc/passwd|group|nsswitch.conf)
-- **Next Milestone:** chage write modes or vipw/vigr (PAM/crypt-dependent tools deferred)
+- **Test Evidence:** cargo test + 562 differential cases vs Debian shadow 4.13+dfsg1-4ubuntu3.4 (byte-identical stdout/stderr/rc and resulting database file bytes; NSS tools verified under user+mount namespaces with fixture /etc/passwd|group|nsswitch.conf)
+- **Next Milestone:** chage write modes (get_date port) or useradd/usermod family (PAM/crypt-dependent tools deferred)
 
 ## 2. Source of Truth
 
 - `COMPONENT.toml`: component contract (`provides`, `depends_on`), version, and maturity.
 - `STATUS.md` & `wiki/`: current working status, connections, and dated roadmap.
 - `tools-sigmaos.sh`: fleet interconnect hook.
-- Key source files: `src/bin/chage.rs`, `src/bin/expiry.rs`, `src/bin/faillog.rs`, `src/bin/groups.rs`, `src/bin/grpck.rs`, `src/bin/grpconv.rs`, `src/bin/grpunconv.rs`, `src/bin/id.rs`, `src/bin/lastlog.rs`, `src/bin/nologin.rs`, `src/bin/pwck.rs`, `src/bin/pwconv.rs`
+- Key source files: `src/bin/chage.rs`, `src/bin/expiry.rs`, `src/bin/faillog.rs`, `src/bin/groups.rs`, `src/bin/grpck.rs`, `src/bin/grpconv.rs`, `src/bin/grpunconv.rs`, `src/bin/id.rs`, `src/bin/lastlog.rs`, `src/bin/nologin.rs`, `src/bin/vipw.rs`, `src/bin/pwck.rs`, `src/bin/pwconv.rs`
 
 ## 3. Domain Rules & Open-Source OS Parity (CLI Utilities, Coreutils, Developer Tools & Libraries)
 

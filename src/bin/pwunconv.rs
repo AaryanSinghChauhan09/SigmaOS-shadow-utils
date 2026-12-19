@@ -42,7 +42,7 @@ fn usage(ctx: &mut Ctx, status: i32) -> ! {
 }
 
 fn syslog_msg(sev: u8, prog: &str, msg: &str) {
-    let pri = (4u8 << 3) | sev;
+    let pri = (52u8 << 3) | sev;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

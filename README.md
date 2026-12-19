@@ -18,6 +18,7 @@ Faithful Rust ports of the shadow-utils account tools:
 | `id` | shadow id(1) | real/effective uid+gid, `-a` group set |
 | `groups` | shadow groups(1) | group membership for self or a named user |
 | `vipw` | shadow vipw(8) | lock+edit passwd/shadow/group/gshadow via $VISUAL/$EDITOR (`vigr` argv0 alias) |
+| `groupadd` | shadow groupadd(8) | create groups: `-g` gid, `-r` system, `-o` non-unique, `-U` members, `-K` login.defs overrides, `-P` prefix, `--extrausers` |
 
 The inspection/write tools replicate Debian shadow 4.13+dfsg1
 (4ubuntu3.4) parsing (sgetspent/sgetpwent/sgetgrent/sgetsgent),
