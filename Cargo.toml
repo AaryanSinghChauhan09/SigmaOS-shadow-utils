@@ -29,8 +29,15 @@ path = "src/bin/lastlog.rs"
 name = "chage"
 path = "src/bin/chage.rs"
 
+[[bin]]
+name = "pwck"
+path = "src/bin/pwck.rs"
+
 [dependencies]
 chrono = "0.4"
-rustix = { version = "1", features = ["process", "thread"] }
+rustix = { version = "1", features = ["fs", "process", "thread"] }
 
 [workspace]
+[[bin]]
+name = "grpck"
+path = "src/bin/grpck.rs"

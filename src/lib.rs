@@ -7,7 +7,9 @@
 //! are accepted/rejected exactly like the reference implementation.
 
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -684,8 +686,7 @@ pub fn scan_opts(args: &[String], specs: &[OptSpec], prog: &str) -> OptScan {
             if matches.is_empty() {
                 eprintln!("{}: unrecognized option '--{}'", prog, name);
                 opts.push(('?', None));
-                i += 1;
-                continue;
+                return OptScan { opts, operands };
             }
             if matches.len() > 1 {
                 let mut names: Vec<&str> = matches.iter().map(|s| s.long).collect();
@@ -700,8 +701,7 @@ pub fn scan_opts(args: &[String], specs: &[OptSpec], prog: &str) -> OptScan {
                         .collect::<String>()
                 );
                 opts.push(('!', None));
-                i += 1;
-                continue;
+                return OptScan { opts, operands };
             }
             let spec = matches[0];
             match spec.has_arg {
@@ -712,6 +712,7 @@ pub fn scan_opts(args: &[String], specs: &[OptSpec], prog: &str) -> OptScan {
                             prog, spec.long
                         );
                         opts.push(('?', None));
+                        return OptScan { opts, operands };
                     } else {
                         opts.push((spec.short, None));
                     }
@@ -725,6 +726,7 @@ pub fn scan_opts(args: &[String], specs: &[OptSpec], prog: &str) -> OptScan {
                     } else {
                         eprintln!("{}: option '--{}' requires an argument", prog, spec.long);
                         opts.push(('?', None));
+                        return OptScan { opts, operands };
                     }
                 }
                 _ => opts.push((spec.short, inline_arg)),
@@ -740,8 +742,7 @@ pub fn scan_opts(args: &[String], specs: &[OptSpec], prog: &str) -> OptScan {
             let Some(spec) = specs.iter().find(|s| s.short == c) else {
                 eprintln!("{}: invalid option -- '{}'", prog, c);
                 opts.push(('?', None));
-                j += 1;
-                continue;
+                return OptScan { opts, operands };
             };
             match spec.has_arg {
                 0 => {
@@ -759,7 +760,7 @@ pub fn scan_opts(args: &[String], specs: &[OptSpec], prog: &str) -> OptScan {
                     } else {
                         eprintln!("{}: option requires an argument -- '{}'", prog, c);
                         opts.push(('?', None));
-                        j += 1;
+                        return OptScan { opts, operands };
                     }
                 }
                 _ => {
@@ -940,16 +941,19 @@ impl Ctx {
     pub fn eprint(&mut self, s: &str) {
         self.err.extend_from_slice(s.as_bytes());
     }
-    /// Flush both streams. stderr is unbuffered in C while stdout is
+    /// Flush both streams, draining the buffers (C stdio flush empties
+    /// the buffer). stderr is unbuffered in C while stdout is
     /// block-buffered to pipes, so on merged captures all stderr
     /// diagnostics precede the stdout dump — emit err first.
-    pub fn flush(&self) -> i32 {
+    pub fn flush(&mut self) -> i32 {
         let mut se = std::io::stderr().lock();
         let mut so = std::io::stdout().lock();
         let _ = se.write_all(&self.err);
         let _ = se.flush();
         let _ = so.write_all(&self.out);
         let _ = so.flush();
+        self.out.clear();
+        self.err.clear();
         0
     }
 }
@@ -1293,10 +1297,79 @@ fn getdef_ulong_impl(item: &str, login_defs: &Path, dflt: u64) -> u64 {
     match getulong_pub(&v) {
         Some(n) => n,
         None => {
-            eprintln!("configuration error - cannot parse {} value: '{}'", item, v);
+            // C: fprintf(shadow_logfd, "configuration error ...") — no \n.
+            eprint!("configuration error - cannot parse {} value: '{}'", item, v);
             dflt
         }
     }
+}
+
+/// getdef_str(): raw string value of a login.defs item (None if unset).
+pub fn getdef_str(item: &str, login_defs: &Path) -> Option<String> {
+    def_value(item, login_defs)
+}
+
+/// getdef_bool(): true iff the item's value case-insensitively equals "yes".
+pub fn getdef_bool(item: &str, login_defs: &Path) -> bool {
+    match def_value(item, login_defs) {
+        Some(v) => v.eq_ignore_ascii_case("yes"),
+        None => false,
+    }
+}
+
+/// getdef_num(): getlong parse, must fit in int; on failure prints the
+/// "configuration error" diagnostic (no trailing newline, like C) to
+/// stderr and returns dflt.
+pub fn getdef_num(item: &str, login_defs: &Path, dflt: i64) -> i64 {
+    let Some(v) = def_value(item, login_defs) else {
+        return dflt;
+    };
+    match getlong(&v) {
+        Some(n) if n >= i32::MIN as i64 && n <= i32::MAX as i64 => n,
+        _ => {
+            eprint!("configuration error - cannot parse {} value: '{}'", item, v);
+            dflt
+        }
+    }
+}
+
+/// Shared login.defs lookup: last matching `name value` line wins;
+/// value = text after name+whitespace with leading [ \t"'] stripped and
+/// cut at the first '"'.
+fn def_value(item: &str, login_defs: &Path) -> Option<String> {
+    let data = fs::read(login_defs).ok()?;
+    let mut found: Option<String> = None;
+    for raw in data.split(|&b| b == b'\n') {
+        let mut line = String::from_utf8_lossy(raw).into_owned();
+        while line
+            .chars()
+            .last()
+            .map(|c| c.is_whitespace())
+            .unwrap_or(false)
+        {
+            line.pop();
+        }
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(sep) = trimmed.find([' ', '\t']) else {
+            continue;
+        };
+        if &trimmed[..sep] != item {
+            continue;
+        }
+        let after_sep = &trimmed[sep + 1..];
+        let vstart = after_sep
+            .find(|c| c != ' ' && c != '\t' && c != '"' && c != '\'')
+            .unwrap_or(after_sep.len());
+        let mut val = after_sep[vstart..].to_string();
+        if let Some(q) = val.find('"') {
+            val.truncate(q);
+        }
+        found = Some(val);
+    }
+    found
 }
 
 fn getulong_pub(s: &str) -> Option<u64> {
@@ -1334,4 +1407,1425 @@ fn getulong_pub(s: &str) -> Option<u64> {
         return None;
     }
     Some(val as u64)
+}
+
+// ---------------------------------------------------------------------------
+// chkname — libmisc/chkname.c
+// ---------------------------------------------------------------------------
+
+static ALLOW_BAD_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_allow_bad_names(v: bool) {
+    ALLOW_BAD_NAMES.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// isspace() in the C locale.
+fn c_isspace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// is_valid_name(): Debian-relaxed rule ^[^-~+:,\s][^:,\s]*$ — first char
+/// must not be NUL/-/~/+; no ':' ',' or isspace anywhere.
+fn is_valid_name(name: &str) -> bool {
+    if ALLOW_BAD_NAMES.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
+    let b = name.as_bytes();
+    if b.is_empty() || matches!(b[0], b'-' | b'~' | b'+') {
+        return false;
+    }
+    !b.iter().any(|&c| c == b':' || c == b',' || c_isspace(c))
+}
+
+/// is_valid_user_name(): length cap (utmp ut_user = 32) applies even
+/// with --badname; the character rules are bypassed by --badname.
+pub fn is_valid_user_name(name: &str) -> bool {
+    if name.len() > 32 {
+        return false;
+    }
+    is_valid_name(name)
+}
+
+// ---------------------------------------------------------------------------
+// group lookup — getgrgid() files backend (/etc/group)
+// ---------------------------------------------------------------------------
+
+/// Does `group_path` contain an entry whose gid field equals `gid`?
+/// nss_files parsing: name:passwd:gid:members — needs >= 3 fields and a
+/// numeric gid; extra colons in the member list are tolerated by glibc
+/// but a missing gid field rejects the line.
+pub fn getgrgid_exists(group_path: &Path, gid: u32) -> bool {
+    let Ok(data) = fs::read(group_path) else {
+        return false;
+    };
+    for raw in data.split(|&b| b == b'\n') {
+        if raw.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(raw);
+        let line = line.strip_suffix('\r').unwrap_or(&line);
+        let mut it = line.splitn(4, ':');
+        let (_name, _passwd, gidf) = match (it.next(), it.next(), it.next()) {
+            (Some(a), Some(b), Some(c)) => (a, b, c),
+            _ => continue,
+        };
+        // nss_files uses strtoul and requires the whole field to parse.
+        if get_uid(gidf) == Some(gid) {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// commonio — lib/commonio.c entry-list model for pwck/grpck
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DbKind {
+    Passwd,
+    Shadow,
+    Group,
+    Gshadow,
+}
+
+/// One commonio_entry: raw line plus parsed eptr. `line == None` marks a
+/// newly added entry (always `changed`). Exactly one of pw/sp is set,
+/// matching the db kind; both None = unparseable line.
+#[derive(Clone)]
+pub struct DbEntry {
+    pub line: Option<Vec<u8>>,
+    pub pw: Option<PasswdEntry>,
+    pub sp: Option<SpwdEntry>,
+    pub gr: Option<GrpEntry>,
+    pub sg: Option<SgrpEntry>,
+    pub changed: bool,
+}
+
+impl DbEntry {
+    fn nis(&self) -> bool {
+        // name_is_nis(): first byte of (eptr name if present else raw
+        // line) is '+' or '-'.
+        if let Some(p) = &self.pw {
+            return matches!(p.name.as_bytes().first(), Some(b'+') | Some(b'-'));
+        }
+        if let Some(s) = &self.sp {
+            return matches!(s.name.as_bytes().first(), Some(b'+') | Some(b'-'));
+        }
+        if let Some(g) = &self.gr {
+            return matches!(g.name.as_bytes().first(), Some(b'+') | Some(b'-'));
+        }
+        if let Some(s) = &self.sg {
+            return matches!(s.name.as_bytes().first(), Some(b'+') | Some(b'-'));
+        }
+        match &self.line {
+            Some(l) => matches!(l.first(), Some(b'+') | Some(b'-')),
+            None => false,
+        }
+    }
+}
+
+pub struct CommonioDb {
+    pub kind: DbKind,
+    /// dbname(): logical filename shown in diagnostics.
+    pub filename: String,
+    /// Resolved filesystem path actually opened.
+    pub path: PathBuf,
+    pub entries: Vec<DbEntry>,
+    pub changed: bool,
+    pub readonly: bool,
+    pub locked: bool,
+    pub isopen: bool,
+    /// commonio_setname(): true when the user supplied a filename
+    /// operand (changes the locking strategy).
+    pub setname: bool,
+    /// MAX_MEMBERS_PER_GROUP (group_close_hook); 0 disables split_groups.
+    pub group_max_members: usize,
+}
+
+fn db_eptr_name(e: &DbEntry) -> Option<&str> {
+    if let Some(p) = &e.pw {
+        Some(&p.name)
+    } else if let Some(s) = &e.sp {
+        Some(s.name.as_str())
+    } else if let Some(g) = &e.gr {
+        Some(g.name.as_str())
+    } else {
+        e.sg.as_ref().map(|s| s.name.as_str())
+    }
+}
+
+impl CommonioDb {
+    /// commonio_open(): read + parse every line into self.entries.
+    /// Returns Err on open/read failure (caller prints "cannot open").
+    pub fn load(&mut self) -> std::io::Result<()> {
+        let data = fs::read(&self.path)?;
+        let mut entries = Vec::new();
+        // Split into lines on '\n'; a trailing '\n' does not create a
+        // final empty entry, but interior empty lines do.
+        let mut parts: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
+        if data.is_empty() || data.last() == Some(&b'\n') {
+            parts.pop();
+        }
+        // sgetgrent's static grpfields[]: a line with only 3 fields
+        // reuses the previous line's 4th field (upstream quirk).
+        let mut prev_gfield3: Option<String> = None;
+        for raw in parts {
+            let line = raw.to_vec();
+            let nis = matches!(line.first(), Some(b'+') | Some(b'-'));
+            let mut pw = None;
+            let mut sp = None;
+            let mut gr = None;
+            let mut sg = None;
+            if !nis {
+                let text = String::from_utf8_lossy(&line);
+                match self.kind {
+                    DbKind::Passwd => pw = parse_passwd_line(&text),
+                    DbKind::Shadow => sp = parse_shadow_line(&text),
+                    DbKind::Group => gr = parse_group_line(&text, &mut prev_gfield3),
+                    DbKind::Gshadow => sg = parse_sgroup_line(&text),
+                }
+            }
+            entries.push(DbEntry {
+                line: Some(line),
+                pw,
+                sp,
+                gr,
+                sg,
+                changed: false,
+            });
+        }
+        self.entries = entries;
+        self.changed = false;
+        self.isopen = true;
+        Ok(())
+    }
+
+    /// commonio_locate(): first entry whose eptr name matches.
+    pub fn locate(&self, name: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| db_eptr_name(e) == Some(name))
+    }
+
+    /// commonio_del_entry().
+    pub fn del_entry(&mut self, idx: usize) {
+        self.entries.remove(idx);
+        self.changed = true;
+    }
+
+    /// commonio_update(): replace first matching eptr or append a new
+    /// entry before the first NIS entry. Returns false (and prints the
+    /// "Multiple entries" diagnostic) on duplicate names.
+    pub fn update(&mut self, pw: &PasswdEntry) -> bool {
+        let name = pw.name.clone();
+        if let Some(idx) = self.locate(&name) {
+            return self.replace_at(idx, &name, |e| e.pw = Some(pw.clone()));
+        }
+        self.insert_new(DbEntry {
+            line: None,
+            pw: Some(pw.clone()),
+            sp: None,
+            gr: None,
+            sg: None,
+            changed: true,
+        })
+    }
+
+    pub fn update_sp(&mut self, sp: &SpwdEntry) -> bool {
+        let name = sp.name.clone();
+        if let Some(idx) = self.locate(&name) {
+            return self.replace_at(idx, &name, |e| e.sp = Some(sp.clone()));
+        }
+        self.insert_new(DbEntry {
+            line: None,
+            pw: None,
+            sp: Some(sp.clone()),
+            gr: None,
+            sg: None,
+            changed: true,
+        })
+    }
+
+    /// commonio_update() found-entry path: fail on a later duplicate.
+    fn replace_at(&mut self, idx: usize, name: &str, set: impl Fn(&mut DbEntry)) -> bool {
+        if self.entries[idx + 1..]
+            .iter()
+            .any(|e| db_eptr_name(e) == Some(name))
+        {
+            eprintln!(
+                "Multiple entries named '{}' in {}. Please fix this with pwck or grpck.",
+                name, self.filename
+            );
+            return false;
+        }
+        set(&mut self.entries[idx]);
+        self.entries[idx].changed = true;
+        self.changed = true;
+        true
+    }
+
+    /// commonio_update() not-found path: insert before the first NIS
+    /// entry (KEEP_NIS_AT_END), else append.
+    fn insert_new(&mut self, entry: DbEntry) -> bool {
+        let nis_idx = self.entries.iter().position(|e| e.nis());
+        match nis_idx {
+            Some(i) => self.entries.insert(i, entry),
+            None => self.entries.push(entry),
+        }
+        self.changed = true;
+        true
+    }
+
+    /// commonio_sort() with pw_cmp: stable sort of the non-NIS prefix by
+    /// uid, entries without eptr last. (glibc qsort is not stable for
+    /// equal uids; equal-uid order is a documented approximation.)
+    pub fn sort_pw(&mut self) {
+        let end = self
+            .entries
+            .iter()
+            .position(|e| {
+                matches!(
+                    e.line.as_ref().and_then(|l| l.first()),
+                    Some(b'+') | Some(b'-')
+                )
+            })
+            .unwrap_or(self.entries.len());
+        if end <= 1 {
+            return;
+        }
+        self.entries[..end].sort_by(|a, b| {
+            let ua = a.pw.as_ref().map(|p| p.uid);
+            let ub = b.pw.as_ref().map(|p| p.uid);
+            match (ua, ub) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(x), Some(y)) => x.cmp(&y),
+            }
+        });
+        self.changed = true;
+    }
+
+    /// commonio_sort_wrt(): reorder shadow entries to passwd order.
+    /// Matched entries move to the front in passwd order; unmatched keep
+    /// their relative order after them. Sets changed even with zero
+    /// matches (but returns early when the shadow db is empty).
+    pub fn sort_wrt(&mut self, passwd: &CommonioDb) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut matched: Vec<DbEntry> = Vec::new();
+        for pe in &passwd.entries {
+            let Some(pw) = &pe.pw else { continue };
+            // find first sp entry with this name in the CURRENT list
+            if let Some(idx) = self
+                .entries
+                .iter()
+                .position(|e| e.sp.as_ref().map(|s| s.name.as_str()) == Some(pw.name.as_str()))
+            {
+                matched.push(self.entries.remove(idx));
+            }
+        }
+        // C prepends each discovered entry onto a chain then re-links
+        // front-first, yielding passwd order at the front.
+        let mut rest = std::mem::take(&mut self.entries);
+        rest.splice(0..0, matched);
+        self.entries = rest;
+        self.changed = true;
+    }
+
+    /// commonio_close() write path: backup `name-`, write `name+`,
+    /// rename over `name`. Returns false on any failure (caller prints
+    /// "failure while writing changes"). No-op when unchanged/readonly.
+    pub fn commit(&mut self) -> bool {
+        if !self.isopen {
+            return true;
+        }
+        self.isopen = false;
+        if self.readonly || !self.changed {
+            return true;
+        }
+        // group_close_hook() runs before the backup/write in
+        // commonio_close().
+        if self.kind == DbKind::Group && self.group_max_members > 0 {
+            self.split_groups(self.group_max_members);
+        }
+        write_db_file(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pwio/shadowio serializers — putpwent/putspent + valid_field
+// ---------------------------------------------------------------------------
+
+/// valid_field(): field must not contain ':' or '\n'.
+fn valid_field(s: &str, sep: &str) -> bool {
+    !s.bytes().any(|b| sep.as_bytes().contains(&b))
+}
+
+/// passwd_put() + putpwent(): "name:passwd:uid:gid:gecos:dir:shell\n".
+/// uid/gid print as unsigned decimal.
+pub fn serialize_passwd(p: &PasswdEntry) -> Option<Vec<u8>> {
+    let total = p.name.len() + p.passwd.len() + p.gecos.len() + p.dir.len() + p.shell.len() + 100;
+    if !valid_field(&p.name, ":\n")
+        || !valid_field(&p.passwd, ":\n")
+        || p.uid == u32::MAX
+        || p.gid == u32::MAX
+        || !valid_field(&p.gecos, ":\n")
+        || !valid_field(&p.dir, ":\n")
+        || !valid_field(&p.shell, ":\n")
+        || total > PASSWD_ENTRY_MAX_LENGTH
+    {
+        return None;
+    }
+    Some(
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}\n",
+            p.name, p.passwd, p.uid, p.gid, p.gecos, p.dir, p.shell
+        )
+        .into_bytes(),
+    )
+}
+
+/// shadow_put() + putspent(): 8 aging fields, optional :flag when set,
+/// trailing newline.
+pub fn serialize_shadow(s: &SpwdEntry) -> Option<Vec<u8>> {
+    let total = s.name.len() + s.passwd.len() + 1000;
+    if !valid_field(&s.name, ":\n")
+        || !valid_field(&s.passwd, ":\n")
+        || total > PASSWD_ENTRY_MAX_LENGTH
+    {
+        return None;
+    }
+    let mut out = format!(
+        "{}:{}:{}:{}:{}:{}:{}:{}",
+        s.name, s.passwd, s.lstchg, s.min, s.max, s.warn, s.inact, s.expire
+    );
+    if let Some(f) = s.flag {
+        out.push_str(&format!(":{}", f));
+    }
+    out.push('\n');
+    Some(out.into_bytes())
+}
+
+fn serialize_entry(e: &DbEntry) -> Option<Vec<u8>> {
+    if let Some(p) = &e.pw {
+        serialize_passwd(p)
+    } else {
+        e.sp.as_ref().and_then(serialize_shadow)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// commonio_close() file writing — backup, temp+rename, perms
+// ---------------------------------------------------------------------------
+
+fn write_db_file(db: &CommonioDb) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let name = db.path.to_string_lossy().into_owned();
+    let backup = format!("{}-", name);
+    let temp = format!("{}+", name);
+    let mut errors = 0u32;
+
+    // fstat original for perms/timestamps.
+    let Ok(md) = fs::metadata(&db.path) else {
+        return false;
+    };
+    let perm = md.mode() & 0o7777;
+    let uid = md.uid();
+    let gid = md.gid();
+
+    // create_backup(): write original bytes to `name-` with the original
+    // file's mode&0664, uid and gid; then restore atime/mtime.
+    let backup_ok = (|| -> bool {
+        let data = match fs::read(&db.path) {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        let mut f = match OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&backup)
+        {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if fchown_fchmod(&f, uid, gid, perm & 0o664).is_err() {
+            return false;
+        }
+        use std::io::Write;
+        if f.write_all(&data).is_err() || f.sync_all().is_err() {
+            return false;
+        }
+        drop(f);
+        // utime(backup, {atime, mtime})
+        utime_path(
+            &backup,
+            md.atime(),
+            md.atime_nsec(),
+            md.mtime(),
+            md.mtime_nsec(),
+        )
+    })();
+    if !backup_ok {
+        errors += 1;
+    }
+    // C aborts the whole close when backup creation failed.
+    if errors != 0 {
+        return false;
+    }
+
+    // Temp file `name+`: same perms treatment, write_all, fsync.
+    let write_ok = (|| -> bool {
+        let mut out: Vec<u8> = Vec::new();
+        for e in &db.entries {
+            if e.changed {
+                let Some(bytes) = serialize_entry_full(e) else {
+                    return false;
+                };
+                out.extend_from_slice(&bytes);
+            } else if let Some(line) = &e.line {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+            }
+        }
+        let mut f = match OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp)
+        {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if fchown_fchmod(&f, uid, gid, perm & 0o664).is_err() {
+            return false;
+        }
+        use std::io::Write;
+        if f.write_all(&out).is_err() || f.sync_all().is_err() {
+            return false;
+        }
+        drop(f);
+        true
+    })();
+    if !write_ok {
+        let _ = fs::remove_file(&temp);
+        return false;
+    }
+
+    // lrename(): if `name` is a symlink, rename onto its target.
+    let dest = match fs::symlink_metadata(&db.path) {
+        Ok(md) if md.file_type().is_symlink() => {
+            fs::canonicalize(&db.path).unwrap_or_else(|_| db.path.clone())
+        }
+        _ => db.path.clone(),
+    };
+    if fs::rename(&temp, &dest).is_err() {
+        return false;
+    }
+    NCSD_NEED_RELOAD.store(true, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+/// fopen_set_perms() tail: fchown(uid,gid) + fchmod(mode&0664) on the
+/// open temp/backup file.
+fn fchown_fchmod(f: &std::fs::File, uid: u32, gid: u32, mode: u32) -> std::io::Result<()> {
+    use rustix::fs::{fchmod, fchown, Mode};
+    use rustix::process::{Gid, Uid};
+    fchown(f, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    fchmod(f, Mode::from_raw_mode(mode))
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    Ok(())
+}
+
+fn utime_path(path: &str, atime: i64, atime_nsec: i64, mtime: i64, mtime_nsec: i64) -> bool {
+    use rustix::fs::{utimensat, AtFlags, Timespec, Timestamps, CWD};
+    let ts = Timestamps {
+        last_access: Timespec {
+            tv_sec: atime,
+            tv_nsec: atime_nsec,
+        },
+        last_modification: Timespec {
+            tv_sec: mtime,
+            tv_nsec: mtime_nsec,
+        },
+    };
+    utimensat(CWD, path, &ts, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// commonio locking — commonio_lock/unlock, do_lock_file, lckpwdf emulation
+// ---------------------------------------------------------------------------
+
+static LOCK_COUNT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub static NCSD_NEED_RELOAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PWD_LOCK_FD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+/// geteuid() != 0.
+fn non_root() -> bool {
+    my_uid() != 0
+}
+
+/// kill(pid, 0) == 0 — process exists and we may signal it.
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        // kill(0/-n,0) targets groups; not produced by get_pid for real
+        // lock files in practice — treat as dead.
+        return false;
+    }
+    let Some(p) = rustix::process::Pid::from_raw(pid) else {
+        return false;
+    };
+    rustix::process::test_kill_process(p).is_ok()
+}
+
+/// get_pid(): strtoll base-10, whole C-string must be consumed, must fit
+/// pid_t (i32).
+fn parse_lock_pid(buf: &[u8]) -> Option<i32> {
+    // C string semantics: content up to the first NUL.
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let s = std::str::from_utf8(&buf[..end]).ok()?;
+    let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    // strtoll: optional sign then digits; endptr must be at '\0'.
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let start = i;
+    let mut val: i128 = 0;
+    let mut neg = false;
+    if i > 0 && bytes[0] == b'-' {
+        neg = true;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val * 10 + (bytes[i] - b'0') as i128;
+        i += 1;
+    }
+    if i == start || i != bytes.len() {
+        return None;
+    }
+    let v = if neg { -val } else { val };
+    if v < i32::MIN as i128 || v > i32::MAX as i128 {
+        return None;
+    }
+    Some(v as i32)
+}
+
+/// do_lock_file(): create `file` (0600) containing "pid\0", hardlink it
+/// to `lock`, verify link count == 2, remove `file`. On existing lock,
+/// validate/remove stale locks. Diagnostics go to stderr (shadow_logfd).
+fn do_lock_file(file: &str, lock: &str, log: bool, prog: &str) -> bool {
+    let pidstr = format!("{}\0", std::process::id());
+    // open(file, O_CREAT|O_TRUNC|O_WRONLY, 0600)
+    let mut f = match OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(file)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            if log {
+                eprintln!("{}: {}: {}", prog, file, io_err_text(&e));
+            }
+            return false;
+        }
+    };
+    use std::io::Write;
+    if f.write_all(pidstr.as_bytes()).is_err() || f.sync_all().is_err() {
+        if log {
+            eprintln!("{}: {} file write error", prog, file);
+        }
+        drop(f);
+        let _ = fs::remove_file(file);
+        return false;
+    }
+    drop(f);
+
+    if fs::hard_link(file, lock).is_ok() {
+        let ok = check_link_count(file, log, prog);
+        let _ = fs::remove_file(file);
+        return ok;
+    }
+
+    // Lock exists: inspect its PID.
+    let mut buf = [0u8; 31];
+    let n = match std::fs::File::open(lock).and_then(|mut f| {
+        use std::io::Read;
+        f.read(&mut buf)
+    }) {
+        Ok(n) => n,
+        Err(e) => {
+            if log {
+                eprintln!("{}: {}: {}", prog, lock, io_err_text(&e));
+            }
+            let _ = fs::remove_file(file);
+            return false;
+        }
+    };
+    if n == 0 {
+        if log {
+            eprintln!("{}: existing lock file {} without a PID", prog, lock);
+        }
+        let _ = fs::remove_file(file);
+        return false;
+    }
+    let Some(pid) = parse_lock_pid(&buf[..n]) else {
+        let shown = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if log {
+            eprintln!(
+                "{}: existing lock file {} with an invalid PID '{}'",
+                prog, lock, shown
+            );
+        }
+        let _ = fs::remove_file(file);
+        return false;
+    };
+    if pid_alive(pid) {
+        if log {
+            eprintln!("{}: lock {} already used by PID {}", prog, lock, pid);
+        }
+        let _ = fs::remove_file(file);
+        return false;
+    }
+    if fs::remove_file(lock).is_err() {
+        if log {
+            eprintln!("{}: cannot get lock {}", prog, lock);
+        }
+        let _ = fs::remove_file(file);
+        return false;
+    }
+    let ok = if fs::hard_link(file, lock).is_ok() {
+        check_link_count(file, log, prog)
+    } else {
+        if log {
+            eprintln!("{}: cannot get lock {}", prog, lock);
+        }
+        false
+    };
+    let _ = fs::remove_file(file);
+    ok
+}
+
+/// check_link_count(): temp file must have exactly 2 links.
+fn check_link_count(file: &str, log: bool, prog: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(file) {
+        Ok(md) if md.nlink() == 2 => true,
+        Ok(md) => {
+            if log {
+                eprintln!(
+                    "{}: {}: lock file already used (nlink: {})",
+                    prog,
+                    file,
+                    md.nlink()
+                );
+            }
+            false
+        }
+        Err(e) => {
+            if log {
+                eprintln!("{}: {} file stat error: {}", prog, file, io_err_text(&e));
+            }
+            false
+        }
+    }
+}
+
+/// lckpwdf() emulation: /etc/.pwd.lock (chroot-resolved), created 0600 if
+/// absent, fcntl-style exclusive lock held until ulckpwdf. glibc's
+/// lckpwdf only touches .pwd.lock (verified via strace of pwck).
+fn lckpwdf(lock_dir: &Path) -> bool {
+    let path = lock_dir.join(".pwd.lock");
+    // O_WRONLY|O_CREAT 0600, no truncate.
+    let f = match OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    // flock LOCK_EX|LOCK_NB approximates glibc's fcntl lock; sufficient
+    // for sequential runs (the fd is held until ulckpwdf).
+    use rustix::fs::{flock, FlockOperation};
+    match flock(&f, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            let mut g = PWD_LOCK_FD.lock().unwrap();
+            *g = Some(f);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn ulckpwdf() {
+    let mut g = PWD_LOCK_FD.lock().unwrap();
+    *g = None; // drop closes the fd, releasing the flock
+}
+
+/// commonio_lock(): returns true on success. `lock_dir` is the directory
+/// containing /etc/passwd inside the (emulated) chroot for lckpwdf.
+pub fn commonio_lock(db: &mut CommonioDb, lock_dir: &Path, prog: &str, ctx: &mut Ctx) -> bool {
+    if db.locked {
+        return true;
+    }
+    if !db.setname {
+        // HAVE_LCKPWDF path: lckpwdf once (lock_count == 0), then a
+        // single nowait attempt; on failure ulckpwdf and bail.
+        let count = LOCK_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        if count == 0 && !lckpwdf(lock_dir) {
+            if non_root() {
+                ctx.eprint(&format!("{}: Permission denied.\n", prog));
+            }
+            return false;
+        }
+        if lock_nowait_inner(db, true, prog) {
+            return true;
+        }
+        ulckpwdf();
+        return false;
+    }
+    // Old way: 15 tries, 1s apart; non-root gives up after first failure
+    // with "Permission denied."; only the last try logs lock details.
+    for i in 0..15 {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        if lock_nowait_inner(db, i == 14, prog) {
+            return true;
+        }
+        if non_root() {
+            ctx.eprint(&format!("{}: Permission denied.\n", prog));
+            return false;
+        }
+    }
+    false
+}
+
+fn lock_nowait_inner(db: &mut CommonioDb, log: bool, prog: &str) -> bool {
+    if db.locked {
+        return true;
+    }
+    let file = format!("{}.{}", db.path.display(), std::process::id());
+    let lock = format!("{}.lock", db.path.display());
+    if do_lock_file(&file, &lock, log, prog) {
+        db.locked = true;
+        LOCK_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+/// commonio_unlock(): close (committing pending changes), remove the
+/// `.lock` file, decrement the global lock count; on the last unlock,
+/// flush caches if anything was written and release lckpwdf.
+pub fn commonio_unlock(db: &mut CommonioDb, ctx: &mut Ctx) -> bool {
+    if db.isopen {
+        db.readonly = true;
+        if !db.commit() {
+            if db.locked {
+                dec_lock_count(ctx);
+            }
+            return false;
+        }
+    }
+    if db.locked {
+        db.locked = false;
+        let lock = format!("{}.lock", db.path.display());
+        let _ = fs::remove_file(&lock);
+        dec_lock_count(ctx);
+        return true;
+    }
+    false
+}
+
+fn dec_lock_count(ctx: &mut Ctx) {
+    let prev = LOCK_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    if prev <= 1 {
+        if NCSD_NEED_RELOAD.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            nscd_flush_cache("passwd", ctx);
+            nscd_flush_cache("group", ctx);
+            sssd_flush_cache(true, true, ctx);
+        }
+        ulckpwdf();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run_command + nscd/sssd cache flush — lib/spawn.c, lib/nscd.c, lib/sssd.c
+// ---------------------------------------------------------------------------
+
+/// run_command(): fork+exec with an EMPTY environment; child exits 127
+/// on ENOENT, 126 (with a diagnostic) on other exec failures. Returns
+/// the exit code, or None when fork/wait itself failed.
+fn run_command(cmd: &str, args: &[&str], ctx: &mut Ctx) -> Option<i32> {
+    // fflush(stdout); fflush(shadow_logfd) — emit pending buffered output
+    // before the child inherits the fds.
+    let _ = ctx.flush();
+    match std::process::Command::new(cmd)
+        .args(args)
+        .env_clear()
+        .status()
+    {
+        Ok(st) => {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(code) = st.code() {
+                Some(code)
+            } else {
+                // WIFEXITED false → signal death
+                let sig = st.signal().unwrap_or(0);
+                Some(-sig - 128) // sentinel handled by callers? see below
+            }
+        }
+        Err(e) => {
+            use std::io::ErrorKind;
+            match e.kind() {
+                ErrorKind::NotFound => Some(127),
+                _ => {
+                    ctx.eprint(&format!(
+                        "{}: cannot execute {}: {}\n",
+                        ctx.prog,
+                        cmd,
+                        io_err_text(&e)
+                    ));
+                    Some(126)
+                }
+            }
+        }
+    }
+}
+
+/// nscd_flush_cache(): spawn `/usr/sbin/nscd -i <service>`.
+/// Exit 127 (not installed) and 1 (inactive) are silent successes.
+pub fn nscd_flush_cache(service: &str, ctx: &mut Ctx) {
+    let Some(status) = run_command("/usr/sbin/nscd", &["nscd", "-i", service], ctx) else {
+        ctx.eprint(&format!("{}: Failed to flush the nscd cache.\n", ctx.prog));
+        return;
+    };
+    if status < 0 {
+        // killed by signal -status-128 → WTERMSIG = -status-128
+        ctx.eprint(&format!(
+            "{}: nscd did not terminate normally (signal {})\n",
+            ctx.prog,
+            -status - 128
+        ));
+        return;
+    }
+    if status == 127 || status == 1 {
+        return;
+    }
+    if status != 0 {
+        ctx.eprint(&format!(
+            "{}: nscd exited with status {}\n",
+            ctx.prog, status
+        ));
+        ctx.eprint(&format!("{}: Failed to flush the nscd cache.\n", ctx.prog));
+    }
+}
+
+/// sssd_flush_cache(): spawn `/usr/sbin/sss_cache -<flags>`; diagnostics
+/// go to syslog (SYSLOG macro), not stderr.
+pub fn sssd_flush_cache(passwd: bool, group: bool, ctx: &mut Ctx) {
+    let mut flags = String::from("-");
+    if passwd {
+        flags.push('U');
+    }
+    if group {
+        flags.push('G');
+    }
+    if flags == "-" {
+        return;
+    }
+    let _ = ctx.flush();
+    let status = match std::process::Command::new("/usr/sbin/sss_cache")
+        .args(["sss_cache", flags.as_str()])
+        .env_clear()
+        .status()
+    {
+        Ok(st) => {
+            use std::os::unix::process::ExitStatusExt;
+            match st.code() {
+                Some(c) => c,
+                None => {
+                    syslog_send(&format!(
+                        "<4>{} {}: sss_cache did not terminate normally (signal {})",
+                        "",
+                        ctx.prog,
+                        st.signal().unwrap_or(0)
+                    ));
+                    return;
+                }
+            }
+        }
+        Err(e) => {
+            use std::io::ErrorKind;
+            match e.kind() {
+                ErrorKind::NotFound => 127,
+                _ => {
+                    ctx.eprint(&format!(
+                        "{}: cannot execute /usr/sbin/sss_cache: {}\n",
+                        ctx.prog,
+                        io_err_text(&e)
+                    ));
+                    126
+                }
+            }
+        }
+    };
+    if status == 127 || status == 1 {
+        return;
+    }
+    if status != 0 {
+        syslog_send(&format!(
+            "<4>{} {}: Failed to flush the sssd cache.",
+            "", ctx.prog
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// yes_or_no — libmisc/yesno.c
+// ---------------------------------------------------------------------------
+
+/// yes_or_no(): read-only mode answers "No" (printed to stdout); else
+/// read one line from stdin (fgets 80 → up to 79 chars) and test the
+/// first byte for y/Y. EOF → false.
+pub fn yes_or_no(read_only: bool, ctx: &mut Ctx) -> bool {
+    if read_only {
+        ctx.print("No\n");
+        return false;
+    }
+    // fflush(stdout) before reading — flush pending output now.
+    let _ = ctx.flush();
+    use std::io::Read;
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let mut buf = Vec::with_capacity(80);
+    let mut byte = [0u8; 1];
+    // fgets(buf, 80): at most 79 chars, stops after '\n'.
+    for _ in 0..79 {
+        match lock.read(&mut byte) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+        }
+    }
+    if buf.is_empty() {
+        return false;
+    }
+    buf[0] == b'y' || buf[0] == b'Y'
+}
+
+// ---------------------------------------------------------------------------
+// group/gshadow — sgetgrent/sgetsgent, groupio/sgroupio for grpck
+// ---------------------------------------------------------------------------
+
+/// struct group eptr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrpEntry {
+    pub name: String,
+    pub passwd: String,
+    pub gid: u32,
+    pub mem: Vec<String>,
+}
+
+/// struct sgrp eptr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SgrpEntry {
+    pub name: String,
+    pub passwd: String,
+    pub adm: Vec<String>,
+    pub mem: Vec<String>,
+}
+
+/// sgetgrent()/sgetsgent() list(): comma-separated members; empty
+/// elements are kept ("a,,b" → [a,"",b]); a single empty field yields [].
+pub fn split_members(s: &str) -> Vec<String> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut v: Vec<String> = s.split(',').map(|m| m.to_string()).collect();
+    // list()/build_list(): a trailing comma does not yield an empty
+    // member ("a," → [a]); interior empties are kept ("a,,b" → [a,"",b]).
+    if s.ends_with(',') {
+        v.pop();
+    }
+    v
+}
+
+/// get_gid(): strtoll base-10, full-string, gid_t (u32) range.
+fn parse_gid(s: &str) -> Option<u32> {
+    let t = s.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c']);
+    if t.is_empty() {
+        return None;
+    }
+    let (neg, digits) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // strtoll ERANGE at i64 bounds — values beyond u64 can't appear in
+    // a u32 gid anyway, but keep the check for completeness.
+    let v: i128 = digits.parse().ok()?;
+    let v = if neg { -v } else { v };
+    if v < 0 || v > u32::MAX as i128 {
+        return None;
+    }
+    Some(v as u32)
+}
+
+/// sgetgrent(): 4 colon fields; needs >=3 colons consumed with the gid
+/// field nonempty and nothing after the 4th field. A line with only 3
+/// fields reuses the previous line's member field (static grpfields[]).
+/// `prev_field3` carries that static slot across calls.
+pub fn parse_group_line(line: &str, prev_field3: &mut Option<String>) -> Option<GrpEntry> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    // Split into up to 4 fields on ':'; track whether a 5th field exists.
+    let mut fields: Vec<&str> = Vec::with_capacity(4);
+    let mut rest = line;
+    let mut extra = false;
+    for _ in 0..4 {
+        if rest.is_empty() && fields.len() < 3 {
+            // ran out of colons
+            break;
+        }
+        match rest.find(':') {
+            Some(i) => {
+                fields.push(&rest[..i]);
+                rest = &rest[i + 1..];
+            }
+            None => {
+                fields.push(rest);
+                rest = "";
+                break;
+            }
+        }
+    }
+    if !rest.is_empty() {
+        extra = true;
+    }
+    // i = number of fields processed; valid iff i>=3, gid field nonempty,
+    // and no trailing field (cp == NULL after the loop).
+    if fields.len() < 3 || fields[2].is_empty() || extra {
+        // fields[3] may still have been written before the failure —
+        // replicate the static-slot update whenever index 3 was reached.
+        if fields.len() == 4 {
+            *prev_field3 = Some(fields[3].to_string());
+        }
+        return None;
+    }
+    // fields[3] present?
+    let mem_src = if fields.len() == 4 {
+        *prev_field3 = Some(fields[3].to_string());
+        fields[3].to_string()
+    } else {
+        prev_field3.clone().unwrap_or_default()
+    };
+    let gid = parse_gid(fields[2])?;
+    Some(GrpEntry {
+        name: fields[0].to_string(),
+        passwd: fields[1].to_string(),
+        gid,
+        mem: split_members(&mem_src),
+    })
+}
+
+/// sgetsgent(): exactly 4 colon fields (i==4 && no trailing colon).
+pub fn parse_sgroup_line(line: &str) -> Option<SgrpEntry> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let mut fields: Vec<&str> = Vec::with_capacity(4);
+    let mut rest = line;
+    for _ in 0..4 {
+        match rest.find(':') {
+            Some(i) => {
+                fields.push(&rest[..i]);
+                rest = &rest[i + 1..];
+            }
+            None => {
+                fields.push(rest);
+                rest = "";
+                break;
+            }
+        }
+    }
+    if fields.len() != 4 || !rest.is_empty() {
+        return None;
+    }
+    Some(SgrpEntry {
+        name: fields[0].to_string(),
+        passwd: fields[1].to_string(),
+        adm: split_members(fields[2]),
+        mem: split_members(fields[3]),
+    })
+}
+
+/// putgrent(): "name:passwd:gid:m1,m2\n" (verified vs glibc).
+pub fn serialize_group(g: &GrpEntry) -> Option<Vec<u8>> {
+    if !valid_field(&g.name, ":\n")
+        || !valid_field(&g.passwd, ":\n")
+        || g.gid == u32::MAX
+        || g.mem.iter().any(|m| !valid_field(m, ",:\n"))
+    {
+        return None;
+    }
+    let mut out = format!("{}:{}:{}:", g.name, g.passwd, g.gid);
+    for (i, m) in g.mem.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(m);
+    }
+    out.push('\n');
+    Some(out.into_bytes())
+}
+
+/// putsgent(): "name:passwd:adm1,adm2:mem1,mem2\n" — always a ':' after
+/// the admin list even when empty.
+pub fn serialize_sgroup(s: &SgrpEntry) -> Option<Vec<u8>> {
+    if !valid_field(&s.name, ":\n")
+        || !valid_field(&s.passwd, ":\n")
+        || s.adm
+            .iter()
+            .chain(s.mem.iter())
+            .any(|m| !valid_field(m, ",:\n"))
+    {
+        return None;
+    }
+    let mut out = format!("{}:{}:", s.name, s.passwd);
+    for (i, m) in s.adm.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(m);
+    }
+    out.push(':');
+    for (i, m) in s.mem.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(m);
+    }
+    out.push('\n');
+    Some(out.into_bytes())
+}
+
+/// is_valid_group_name(): GROUP_NAME_MAX_LENGTH cap + is_valid_name.
+pub fn is_valid_group_name(name: &str) -> bool {
+    // GROUP_NAME_MAX_LENGTH: utmp ut_name size on Linux = 32; the
+    // "arbitrary limit" branch only applies when > 0.
+    if name.len() > GROUP_NAME_MAX_LENGTH {
+        return false;
+    }
+    is_valid_name(name)
+}
+
+/// GROUP_NAME_MAX_LENGTH: configure default "yes" → 32.
+const GROUP_NAME_MAX_LENGTH: usize = 32;
+
+impl CommonioDb {
+    /// commonio_update() for group entries.
+    pub fn update_gr(&mut self, g: &GrpEntry) -> bool {
+        let name = g.name.clone();
+        if let Some(idx) = self.locate(&name) {
+            return self.replace_at(idx, &name, |e| e.gr = Some(g.clone()));
+        }
+        self.insert_new(DbEntry {
+            line: None,
+            pw: None,
+            sp: None,
+            gr: Some(g.clone()),
+            sg: None,
+            changed: true,
+        })
+    }
+
+    /// commonio_update() for gshadow entries.
+    pub fn update_sg(&mut self, s: &SgrpEntry) -> bool {
+        let name = s.name.clone();
+        if let Some(idx) = self.locate(&name) {
+            return self.replace_at(idx, &name, |e| e.sg = Some(s.clone()));
+        }
+        self.insert_new(DbEntry {
+            line: None,
+            pw: None,
+            sp: None,
+            gr: None,
+            sg: Some(s.clone()),
+            changed: true,
+        })
+    }
+
+    /// commonio_sort() with gr_cmp: GID order, NULL-eptr entries last,
+    /// NIS suffix untouched.
+    pub fn sort_grp(&mut self) {
+        let end = self
+            .entries
+            .iter()
+            .position(|e| {
+                matches!(
+                    e.line.as_ref().and_then(|l| l.first()),
+                    Some(b'+') | Some(b'-')
+                )
+            })
+            .unwrap_or(self.entries.len());
+        if end <= 1 {
+            return;
+        }
+        self.entries[..end].sort_by(|a, b| {
+            let ua = a.gr.as_ref().map(|g| g.gid);
+            let ub = b.gr.as_ref().map(|g| g.gid);
+            match (ua, ub) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(x), Some(y)) => x.cmp(&y),
+            }
+        });
+        self.changed = true;
+    }
+
+    /// commonio_sort_wrt() for gshadow: reorder to group order by name.
+    pub fn sort_wrt_grp(&mut self, group: &CommonioDb) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut matched: Vec<DbEntry> = Vec::new();
+        for ge in &group.entries {
+            let Some(g) = &ge.gr else { continue };
+            if let Some(idx) = self
+                .entries
+                .iter()
+                .position(|e| e.sg.as_ref().map(|s| s.name.as_str()) == Some(g.name.as_str()))
+            {
+                matched.push(self.entries.remove(idx));
+            }
+        }
+        let mut rest = std::mem::take(&mut self.entries);
+        rest.splice(0..0, matched);
+        self.entries = rest;
+        self.changed = true;
+    }
+
+    /// group_open_hook(): merge entries with identical
+    /// (name, passwd, gid) when MAX_MEMBERS_PER_GROUP > 0.
+    /// merge_group_entries(): gr1->line becomes "l1\nl2", members union.
+    pub fn merge_duplicate_groups(&mut self) {
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let Some(g1) = self.entries[i].gr.clone() else {
+                i += 1;
+                continue;
+            };
+            let mut j = i + 1;
+            while j < self.entries.len() {
+                let merge = match (&self.entries[j].gr, &self.entries[i].line) {
+                    (Some(g2), _) => {
+                        g2.name == g1.name && g2.passwd == g1.passwd && g2.gid == g1.gid
+                    }
+                    _ => false,
+                };
+                if !merge {
+                    j += 1;
+                    continue;
+                }
+                // merge gr2 into gr1
+                let g2 = self.entries[j].gr.clone().unwrap();
+                let l1 = String::from_utf8_lossy(self.entries[i].line.as_deref().unwrap_or(b""))
+                    .into_owned();
+                let l2 = String::from_utf8_lossy(self.entries[j].line.as_deref().unwrap_or(b""))
+                    .into_owned();
+                self.entries[i].line = Some(format!("{}\n{}", l1, l2).into_bytes());
+                let mut mem = self.entries[i].gr.as_ref().unwrap().mem.clone();
+                for m in &g2.mem {
+                    if !mem.contains(m) {
+                        mem.push(m.clone());
+                    }
+                }
+                if let Some(g) = self.entries[i].gr.as_mut() {
+                    g.mem = mem;
+                }
+                self.entries.remove(j);
+                // C continues inner loop at gr2->next (now index j);
+                // gr1 stays — do not advance j.
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    /// group_close_hook()/split_groups(): for each CHANGED group entry
+    /// with more than max_members members, split the tail into a new
+    /// entry inserted right after (which is itself re-checked).
+    /// Runs inside commonio_close before the backup/write.
+    pub fn split_groups(&mut self, max_members: usize) {
+        if max_members == 0 {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let do_split = {
+                let e = &self.entries[i];
+                e.changed
+                    && e.gr
+                        .as_ref()
+                        .map(|g| g.mem.len() > max_members)
+                        .unwrap_or(false)
+            };
+            if !do_split {
+                i += 1;
+                continue;
+            }
+            // gptr keeps first max_members; the new entry (a dup whose
+            // member list is shifted left by max_members) gets the rest.
+            let full = self.entries[i].gr.as_ref().unwrap().mem.clone();
+            let (keep, rest) = full.split_at(max_members);
+            if let Some(g) = self.entries[i].gr.as_mut() {
+                g.mem = keep.to_vec();
+                g.mem.shrink_to_fit();
+            }
+            let new_entry = DbEntry {
+                line: None,
+                pw: None,
+                sp: None,
+                gr: Some(GrpEntry {
+                    name: self.entries[i].gr.as_ref().unwrap().name.clone(),
+                    passwd: self.entries[i].gr.as_ref().unwrap().passwd.clone(),
+                    gid: self.entries[i].gr.as_ref().unwrap().gid,
+                    mem: rest.to_vec(),
+                }),
+                sg: None,
+                changed: true,
+            };
+            self.entries.insert(i + 1, new_entry);
+            self.changed = true;
+            // C's for-loop advances to gr->next which is the NEW entry —
+            // it gets split again if still over the limit.
+            i += 1;
+        }
+    }
+}
+
+fn serialize_entry_full(e: &DbEntry) -> Option<Vec<u8>> {
+    if let Some(g) = &e.gr {
+        serialize_group(g)
+    } else if let Some(s) = &e.sg {
+        serialize_sgroup(s)
+    } else {
+        serialize_entry(e)
+    }
 }
