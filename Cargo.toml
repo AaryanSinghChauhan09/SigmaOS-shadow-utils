@@ -25,6 +25,10 @@ path = "src/bin/faillog.rs"
 name = "lastlog"
 path = "src/bin/lastlog.rs"
 
+[[bin]]
+name = "chage"
+path = "src/bin/chage.rs"
+
 [dependencies]
 chrono = "0.4"
 rustix = { version = "1", features = ["process", "thread"] }

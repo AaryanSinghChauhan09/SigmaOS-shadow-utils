@@ -3,14 +3,14 @@ name = "SigmaOS-shadow-utils"
 tier = 3
 stability = "beta"
 language = "rust"
-description = "shadow-utils inspection tools: nologin, expiry, faillog, lastlog — faithful ports of shadow 4.13 semantics"
+description = "shadow-utils inspection tools: nologin, expiry, faillog, lastlog, chage -l — faithful ports of shadow 4.13 semantics"
 upstream = []
 
 [contract]
-provides = ["sigmaos-nologin", "sigmaos-expiry", "sigmaos-faillog", "sigmaos-lastlog", "nologin", "expiry", "faillog", "lastlog"]
+provides = ["sigmaos-nologin", "sigmaos-expiry", "sigmaos-faillog", "sigmaos-lastlog", "nologin", "expiry", "faillog", "lastlog", "sigmaos-chage", "chage"]
 depends_on = []
 
 [maturity]
 status = "Implemented"
 test_evidence = "cargo test + 87 differential cases vs shadow 4.13 (byte-identical stdout/stderr/rc and resulting database file bytes)"
-next_milestone = "pwck/grpck/chage -l port"
+next_milestone = "pwck/grpck or chage write modes"

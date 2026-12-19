@@ -14,6 +14,7 @@ use std::process::Command;
 pub const DAY: i64 = 24 * 3600;
 pub const E_SUCCESS: i32 = 0;
 pub const E_NOPERM: i32 = 1;
+pub const E_SHADOW_NOTFOUND: i32 = 15;
 pub const E_USAGE: i32 = 2;
 pub const E_BAD_ARG: i32 = 3;
 pub const E_CMD_NOEXEC: i32 = 126;
@@ -280,13 +281,18 @@ pub fn parse_shadow_line(line: &str) -> Option<SpwdEntry> {
     if cp < bytes.len() || (i != FIELDS_SPW && i != OFIELDS_SPW) {
         return None;
     }
+    // Aging fields must parse as a long in [0, UINT32_MAX]; empty
+    // means -1 (unset). Anything else — negative literal, value above
+    // UINT32_MAX, or a getlong failure — rejects the whole entry.
+    // (Verified against the installed binaries: expiry rejects a
+    // 2^32 expire field, chage wraps displayed values at int32.)
     let day = |idx: usize| -> Option<i64> {
         let f = fields[idx];
         if f.is_empty() {
             return Some(-1);
         }
         let v = getlong(f)?;
-        if v < 0 {
+        if v < 0 || v > u32::MAX as i64 {
             return None;
         }
         Some(v)
@@ -313,7 +319,11 @@ pub fn parse_shadow_line(line: &str) -> Option<SpwdEntry> {
     let flag = if fields[8].is_empty() {
         None
     } else {
-        Some(getulong(fields[8])?)
+        let v = getulong(fields[8])?;
+        if v > u32::MAX as u64 {
+            return None;
+        }
+        Some(v)
     };
     Some(SpwdEntry {
         name: fields[0].to_string(),
@@ -454,6 +464,22 @@ pub fn my_uid() -> u32 {
                 if let Some(first) = rest.split_whitespace().next() {
                     if let Ok(u) = first.parse::<u32>() {
                         return u;
+                    }
+                }
+            }
+        }
+    }
+    u32::MAX
+}
+
+/// getgid() via /proc/self/status.
+pub fn my_gid() -> u32 {
+    if let Ok(s) = fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("Gid:") {
+                if let Some(first) = rest.split_whitespace().next() {
+                    if let Ok(g) = first.parse::<u32>() {
+                        return g;
                     }
                 }
             }
@@ -1113,6 +1139,39 @@ pub fn process_root_flag(
 }
 
 fn change_root(root: &str, prog: &str, ctx_err: &mut Vec<u8>) -> Result<(), i32> {
+    // change_root() first drops privileges: setregid(getgid(),getgid())
+    // then setreuid(getuid(),getuid()); on failure it exits EXIT_FAILURE.
+    // Setting all three ids to the current real id is equivalent for
+    // these self-assignments and reproduces the EINVAL failure for
+    // unmapped ids in user namespaces.
+    {
+        use rustix::thread::{set_thread_res_gid, set_thread_res_uid, Gid, Uid};
+        let rgid = my_gid();
+        let ruid = my_uid();
+        let res = set_thread_res_gid(
+            Gid::from_raw(rgid),
+            Gid::from_raw(rgid),
+            Gid::from_raw(rgid),
+        )
+        .and_then(|()| {
+            set_thread_res_uid(
+                Uid::from_raw(ruid),
+                Uid::from_raw(ruid),
+                Uid::from_raw(ruid),
+            )
+        });
+        if let Err(e) = res {
+            ctx_err.extend_from_slice(
+                format!(
+                    "{}: failed to drop privileges ({})\n",
+                    prog,
+                    io_err_text(&std::io::Error::from_raw_os_error(e.raw_os_error()))
+                )
+                .as_bytes(),
+            );
+            return Err(1);
+        }
+    }
     if !root.starts_with('/') {
         ctx_err.extend_from_slice(
             format!(
