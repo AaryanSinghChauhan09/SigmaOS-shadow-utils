@@ -1541,6 +1541,22 @@ pub struct CommonioDb {
     pub setname: bool,
     /// MAX_MEMBERS_PER_GROUP (group_close_hook); 0 disables split_groups.
     pub group_max_members: usize,
+    /// fstat() of the file at open time. None when the file did not
+    /// exist (O_CREAT path) — commonio_close then uses the per-kind
+    /// default mode with uid 0 and the "shadow" group's gid.
+    pub file_stat: Option<FileStat>,
+}
+
+/// stat(2) fields commonio_close() needs from the open file.
+#[derive(Clone, Copy)]
+pub struct FileStat {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime: i64,
+    pub atime_nsec: i64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
 }
 
 fn db_eptr_name(e: &DbEntry) -> Option<&str> {
@@ -1559,7 +1575,34 @@ impl CommonioDb {
     /// commonio_open(): read + parse every line into self.entries.
     /// Returns Err on open/read failure (caller prints "cannot open").
     pub fn load(&mut self) -> std::io::Result<()> {
-        let data = fs::read(&self.path)?;
+        let data = read_db_file(&self.path)?;
+        self.file_stat = file_stat(&self.path);
+        self.parse_data(&data);
+        Ok(())
+    }
+
+    /// commonio_open() with O_CREAT|O_RDWR: a missing file yields an
+    /// empty database (the file itself is created by commonio_close()
+    /// only when something changed).
+    pub fn load_create(&mut self) -> std::io::Result<()> {
+        match read_db_file(&self.path) {
+            Ok(data) => {
+                self.file_stat = file_stat(&self.path);
+                self.parse_data(&data);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.entries.clear();
+                self.changed = false;
+                self.isopen = true;
+                self.file_stat = None;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn parse_data(&mut self, data: &[u8]) {
         let mut entries = Vec::new();
         // Split into lines on '\n'; a trailing '\n' does not create a
         // final empty entry, but interior empty lines do.
@@ -1598,7 +1641,6 @@ impl CommonioDb {
         self.entries = entries;
         self.changed = false;
         self.isopen = true;
-        Ok(())
     }
 
     /// commonio_locate(): first entry whose eptr name matches.
@@ -1645,6 +1687,38 @@ impl CommonioDb {
             sg: None,
             changed: true,
         })
+    }
+
+    /// commonio_remove(): delete the first entry named `name`; prints
+    /// the "Multiple entries" diagnostic and fails when a later
+    /// duplicate exists.
+    pub fn remove_name(&mut self, name: &str) -> bool {
+        let Some(idx) = self.locate(name) else {
+            return false;
+        };
+        if self.entries[idx + 1..]
+            .iter()
+            .any(|e| db_eptr_name(e) == Some(name))
+        {
+            eprintln!(
+                "Multiple entries named '{}' in {}. Please fix this with pwck or grpck.",
+                name, self.filename
+            );
+            return false;
+        }
+        self.entries.remove(idx);
+        self.changed = true;
+        true
+    }
+
+    /// Per-kind st_mode default used by commonio_close() when the file
+    /// did not exist at open time (pwio/groupio 0644, shadowio/sgroupio
+    /// 0440).
+    fn default_st_mode(&self) -> u32 {
+        match self.kind {
+            DbKind::Passwd | DbKind::Group => 0o644,
+            DbKind::Shadow | DbKind::Gshadow => 0o440,
+        }
     }
 
     /// commonio_update() found-entry path: fail on a later duplicate.
@@ -1788,8 +1862,9 @@ pub fn serialize_passwd(p: &PasswdEntry) -> Option<Vec<u8>> {
     )
 }
 
-/// shadow_put() + putspent(): 8 aging fields, optional :flag when set,
-/// trailing newline.
+/// glibc putspent(): always 9 colon-separated fields; negative aging
+/// values print as empty strings, sp_flag prints only when set
+/// (UNSET → empty final field, leaving a trailing ':').
 pub fn serialize_shadow(s: &SpwdEntry) -> Option<Vec<u8>> {
     let total = s.name.len() + s.passwd.len() + 1000;
     if !valid_field(&s.name, ":\n")
@@ -1798,15 +1873,29 @@ pub fn serialize_shadow(s: &SpwdEntry) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let mut out = format!(
-        "{}:{}:{}:{}:{}:{}:{}:{}",
-        s.name, s.passwd, s.lstchg, s.min, s.max, s.warn, s.inact, s.expire
-    );
-    if let Some(f) = s.flag {
-        out.push_str(&format!(":{}", f));
+    fn num(v: i64) -> String {
+        if v < 0 {
+            String::new()
+        } else {
+            v.to_string()
+        }
     }
-    out.push('\n');
-    Some(out.into_bytes())
+    let flag = s.flag.map(|f| f.to_string()).unwrap_or_default();
+    Some(
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}\n",
+            s.name,
+            s.passwd,
+            num(s.lstchg),
+            num(s.min),
+            num(s.max),
+            num(s.warn),
+            num(s.inact),
+            num(s.expire),
+            flag
+        )
+        .into_bytes(),
+    )
 }
 
 fn serialize_entry(e: &DbEntry) -> Option<Vec<u8>> {
@@ -1821,28 +1910,87 @@ fn serialize_entry(e: &DbEntry) -> Option<Vec<u8>> {
 // commonio_close() file writing — backup, temp+rename, perms
 // ---------------------------------------------------------------------------
 
-fn write_db_file(db: &CommonioDb) -> bool {
+/// commonio_open()'s open(2): O_RDONLY|O_RDWR with O_NOCTTY|O_NONBLOCK|
+/// O_NOFOLLOW — symlinks are not followed (ELOOP).
+fn read_db_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    if let Ok(md) = fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() {
+            // ELOOP on Linux.
+            return Err(std::io::Error::from_raw_os_error(40));
+        }
+    }
+    fs::read(path)
+}
+
+/// fstat() snapshot taken at open time.
+fn file_stat(path: &Path) -> Option<FileStat> {
     use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|md| FileStat {
+        mode: md.mode(),
+        uid: md.uid(),
+        gid: md.gid(),
+        atime: md.atime(),
+        atime_nsec: md.atime_nsec(),
+        mtime: md.mtime(),
+        mtime_nsec: md.mtime_nsec(),
+    })
+}
+
+/// spw_file_present()/sgr_file_present(): FORCE_SHADOW in login.defs
+/// or the file exists (access(F_OK)).
+pub fn file_present(path: &Path, login_defs: &Path) -> bool {
+    getdef_bool("FORCE_SHADOW", login_defs) || path.exists()
+}
+
+/// gettime() (libmisc/gettime.c): seconds since the epoch.
+pub fn gettime() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// commonio_close()'s getgrnam("shadow") fallback for new files:
+/// gid of the "shadow" group in the sibling group file, else 0.
+fn shadow_group_gid(db_path: &Path) -> u32 {
+    let Some(dir) = db_path.parent() else {
+        return 0;
+    };
+    let group_path = dir.join("group");
+    let Ok(data) = fs::read(&group_path) else {
+        return 0;
+    };
+    for raw in data.split(|&b| b == b'\n') {
+        let line = String::from_utf8_lossy(raw);
+        let mut f = line.split(':');
+        if f.next() == Some("shadow") {
+            if let Some(g) = f.nth(1).and_then(|s| s.parse::<u32>().ok()) {
+                return g;
+            }
+            return 0;
+        }
+    }
+    0
+}
+
+fn write_db_file(db: &CommonioDb) -> bool {
     let name = db.path.to_string_lossy().into_owned();
     let backup = format!("{}-", name);
     let temp = format!("{}+", name);
-    let mut errors = 0u32;
-
-    // fstat original for perms/timestamps.
-    let Ok(md) = fs::metadata(&db.path) else {
-        return false;
+    // fstat the open file for perms/timestamps; for a file created via
+    // O_CREAT (file_stat == None) commonio_close uses the per-kind
+    // default mode, uid 0 and the "shadow" group's gid.
+    let st = db.file_stat;
+    let (perm, uid, gid, existed) = match st {
+        Some(s) => (s.mode & 0o7777, s.uid, s.gid, true),
+        None => (db.default_st_mode(), 0, shadow_group_gid(&db.path), false),
     };
-    let perm = md.mode() & 0o7777;
-    let uid = md.uid();
-    let gid = md.gid();
 
-    // create_backup(): write original bytes to `name-` with the original
-    // file's mode&0664, uid and gid; then restore atime/mtime.
-    let backup_ok = (|| -> bool {
-        let data = match fs::read(&db.path) {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
+    // create_backup(): only when the file existed at open time (the
+    // O_CREAT/ENOENT path has no fp and skips the backup entirely).
+    if existed {
+        let s = st.unwrap();
+        let data = fs::read(&db.path).unwrap_or_default();
         let mut f = match OpenOptions::new()
             .write(true)
             .create(true)
@@ -1855,26 +2003,17 @@ fn write_db_file(db: &CommonioDb) -> bool {
         if fchown_fchmod(&f, uid, gid, perm & 0o664).is_err() {
             return false;
         }
-        use std::io::Write;
-        if f.write_all(&data).is_err() || f.sync_all().is_err() {
-            return false;
+        {
+            use std::io::Write;
+            if f.write_all(&data).is_err() || f.sync_all().is_err() {
+                return false;
+            }
         }
         drop(f);
         // utime(backup, {atime, mtime})
-        utime_path(
-            &backup,
-            md.atime(),
-            md.atime_nsec(),
-            md.mtime(),
-            md.mtime_nsec(),
-        )
-    })();
-    if !backup_ok {
-        errors += 1;
-    }
-    // C aborts the whole close when backup creation failed.
-    if errors != 0 {
-        return false;
+        if !utime_path(&backup, s.atime, s.atime_nsec, s.mtime, s.mtime_nsec) {
+            return false;
+        }
     }
 
     // Temp file `name+`: same perms treatment, write_all, fsync.

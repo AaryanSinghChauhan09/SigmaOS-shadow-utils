@@ -33,6 +33,14 @@ C-stdio stdout/stderr buffering order (stderr first on merged captures).
   non-root self-list permission check, `-R` chroot, `never` /
   `password must be changed` / `time_t:` branches, and the `changed`
   variable quirk (huge lstchgdate leaves it 0).
+- `pwconv`/`pwunconv`/`grpconv`/`grpunconv`: shadow<->normal converters.
+  CommonioDb gained load_create() (O_CREAT+ENOENT -> empty db, file
+  created at commit only when changed), file_stat snapshot for
+  commonio_close perms (new files: kind default mode, uid 0, "shadow"
+  group gid), remove_name() with duplicate diagnostics, file_present()
+  (FORCE_SHADOW), gettime(). glibc putspent() always emits 9 fields;
+  negative aging values serialize as empty (trailing ':' for UNSET
+  flag) — this corrected serialize_shadow for pwck/grpck writes too.
 
 Parser fidelity notes (verified empirically):
 
@@ -51,6 +59,7 @@ Parser fidelity notes (verified empirically):
   never observable through `-l` anyway.
 
 Differential-verified vs Debian shadow 4.13+dfsg1-4ubuntu3.2: 87 + 72
-chage cases byte-identical (stdout/stderr/rc) including -R chroot
-fixtures, u32-boundary shadow fields, non-root permission paths, and
-error paths.
+chage + 82 pwck/grpck + 240 conv cases byte-identical (stdout/stderr/
+rc plus resulting file bytes incl. modes) covering -R chroot fixtures,
+u32-boundary shadow fields, non-root permission paths, O_CREAT file
+creation, orphan/duplicate entries, and error paths.

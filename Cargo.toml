@@ -41,3 +41,19 @@ rustix = { version = "1", features = ["fs", "process", "thread"] }
 [[bin]]
 name = "grpck"
 path = "src/bin/grpck.rs"
+
+[[bin]]
+name = "pwconv"
+path = "src/bin/pwconv.rs"
+
+[[bin]]
+name = "pwunconv"
+path = "src/bin/pwunconv.rs"
+
+[[bin]]
+name = "grpconv"
+path = "src/bin/grpconv.rs"
+
+[[bin]]
+name = "grpunconv"
+path = "src/bin/grpunconv.rs"

@@ -151,6 +151,7 @@ fn open_files(
         isopen: false,
         setname: !operands.is_empty(),
         group_max_members: 0,
+        file_stat: None,
     };
 
     let login_defs = under_root(root, "/etc/login.defs");
@@ -184,6 +185,7 @@ fn open_files(
         isopen: false,
         setname: sgr_setname,
         group_max_members: 0,
+        file_stat: None,
     });
 
     let mut files = Files {
