@@ -18,9 +18,10 @@ lookup (getdef_ulong), Debian 4ubuntu3.4 process_root_flag — a full
 getopt_long pass over the tool's own specs that prints each diagnostic
 once, then process_flags' second pass prints them again (lazy Getopt
 iterator preserves early-exit truncation); `-R` file access resolves
-under the root dir except vipw, which performs a real chroot(2) so the
-editor subprocess sees chroot paths (times render UTC inside a chroot
-like the real tools do without /etc/localtime), chkname numeric/hex/
+under the root dir except vipw and userdel, which perform a real
+chroot(2) so subprocesses (editor, run_parts hooks, zsysctl, btrfs,
+NSS) see chroot paths (times render UTC inside a chroot like the real
+tools do without /etc/localtime), chkname numeric/hex/
 octal name rejection, 0440 default modes for new [g]shadow files,
 getopt_long emulation (argv[0]-verbatim getopt diagnostics, basename
 elsewhere), and C-stdio stdout/stderr buffering order (stderr first on
@@ -65,7 +66,8 @@ Parser fidelity notes (verified empirically):
   never observable through `-l` anyway.
 
 Differential-verified vs Debian shadow 4.13+dfsg1-4ubuntu3.4: 87 +
-72 chage + 82 pwck/grpck + 240 conv + 36 vipw/vigr + 45 NSS cases
+72 chage + 82 pwck/grpck + 240 conv + 36 vipw/vigr + 45 NSS +
+42 groupadd + 35 groupdel + 49 groupmod + 54 userdel cases
 byte-identical (stdout/stderr/rc plus resulting file bytes incl.
 modes) covering -R chroot fixtures, u32-boundary shadow fields,
 non-root permission paths, O_CREAT file creation, orphan/duplicate

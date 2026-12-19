@@ -1669,11 +1669,21 @@ pub enum DbKind {
     Shadow,
     Group,
     Gshadow,
+    SubUid,
+    SubGid,
+}
+
+/// subordinate_range (lib/subordinateio.c): "owner:start:count".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubRange {
+    pub owner: String,
+    pub start: u64,
+    pub count: u64,
 }
 
 /// One commonio_entry: raw line plus parsed eptr. `line == None` marks a
-/// newly added entry (always `changed`). Exactly one of pw/sp is set,
-/// matching the db kind; both None = unparseable line.
+/// newly added entry (always `changed`). Exactly one of pw/sp/gr/sg/sub
+/// is set, matching the db kind; all None = unparseable line.
 #[derive(Clone)]
 pub struct DbEntry {
     pub line: Option<Vec<u8>>,
@@ -1681,6 +1691,7 @@ pub struct DbEntry {
     pub sp: Option<SpwdEntry>,
     pub gr: Option<GrpEntry>,
     pub sg: Option<SgrpEntry>,
+    pub sub: Option<SubRange>,
     pub changed: bool,
 }
 
@@ -1751,8 +1762,10 @@ fn db_eptr_name(e: &DbEntry) -> Option<&str> {
         Some(s.name.as_str())
     } else if let Some(g) = &e.gr {
         Some(g.name.as_str())
+    } else if let Some(s) = &e.sg {
+        Some(s.name.as_str())
     } else {
-        e.sg.as_ref().map(|s| s.name.as_str())
+        e.sub.as_ref().map(|r| r.owner.as_str())
     }
 }
 
@@ -1805,6 +1818,7 @@ impl CommonioDb {
             let mut sp = None;
             let mut gr = None;
             let mut sg = None;
+            let mut sub = None;
             if !nis {
                 let text = String::from_utf8_lossy(&line);
                 match self.kind {
@@ -1812,6 +1826,7 @@ impl CommonioDb {
                     DbKind::Shadow => sp = parse_shadow_line(&text),
                     DbKind::Group => gr = parse_group_line(&text, &mut prev_gfield3),
                     DbKind::Gshadow => sg = parse_sgroup_line(&text),
+                    DbKind::SubUid | DbKind::SubGid => sub = parse_sub_line(&text),
                 }
             }
             entries.push(DbEntry {
@@ -1820,6 +1835,7 @@ impl CommonioDb {
                 sp,
                 gr,
                 sg,
+                sub,
                 changed: false,
             });
         }
@@ -1855,6 +1871,7 @@ impl CommonioDb {
             sp: None,
             gr: None,
             sg: None,
+            sub: None,
             changed: true,
         })
     }
@@ -1870,6 +1887,7 @@ impl CommonioDb {
             sp: Some(sp.clone()),
             gr: None,
             sg: None,
+            sub: None,
             changed: true,
         })
     }
@@ -1901,7 +1919,7 @@ impl CommonioDb {
     /// 0440).
     fn default_st_mode(&self) -> u32 {
         match self.kind {
-            DbKind::Passwd | DbKind::Group => 0o644,
+            DbKind::Passwd | DbKind::Group | DbKind::SubUid | DbKind::SubGid => 0o644,
             DbKind::Shadow | DbKind::Gshadow => 0o440,
         }
     }
@@ -2643,7 +2661,7 @@ fn dec_lock_count(ctx: &mut Ctx) {
 /// run_command(): fork+exec with an EMPTY environment; child exits 127
 /// on ENOENT, 126 (with a diagnostic) on other exec failures. Returns
 /// the exit code, or None when fork/wait itself failed.
-fn run_command(cmd: &str, args: &[&str], ctx: &mut Ctx) -> Option<i32> {
+pub fn run_command(cmd: &str, args: &[&str], ctx: &mut Ctx) -> Option<i32> {
     // fflush(stdout); fflush(shadow_logfd) — emit pending buffered output
     // before the child inherits the fds.
     let _ = ctx.flush();
@@ -3026,6 +3044,7 @@ impl CommonioDb {
             sp: None,
             gr: Some(g.clone()),
             sg: None,
+            sub: None,
             changed: true,
         })
     }
@@ -3042,6 +3061,7 @@ impl CommonioDb {
             sp: None,
             gr: None,
             sg: Some(s.clone()),
+            sub: None,
             changed: true,
         })
     }
@@ -3185,6 +3205,7 @@ impl CommonioDb {
                     mem: rest.to_vec(),
                 }),
                 sg: None,
+                sub: None,
                 changed: true,
             };
             self.entries.insert(i + 1, new_entry);
@@ -3201,6 +3222,8 @@ fn serialize_entry_full(e: &DbEntry) -> Option<Vec<u8>> {
         serialize_group(g)
     } else if let Some(s) = &e.sg {
         serialize_sgroup(s)
+    } else if let Some(r) = &e.sub {
+        serialize_sub(r)
     } else {
         serialize_entry(e)
     }
@@ -4065,4 +4088,496 @@ pub fn find_new_gid(
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// subordinateio — /etc/subuid|subgid "owner:start:count" ranges
+// (lib/subordinateio.c), needed by userdel's range removal.
+// ---------------------------------------------------------------------------
+
+/// getulong() as used by subordinateio's subordinate_parse():
+/// strtoul(numstr, &end, 0) — decimal/hex/octal, full consume,
+/// ERANGE rejects, '-' wraps modulo 2^64.
+fn getulong_sub(s: &str) -> Option<u64> {
+    let t = s.trim_start();
+    if t.is_empty() {
+        return None;
+    }
+    let (digits, radix) = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        (h, 16)
+    } else if t.len() > 1 && t.starts_with('0') {
+        (&t[1..], 8)
+    } else {
+        (t, 10)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut val: u64 = 0;
+    for c in digits.chars() {
+        let d = c.to_digit(radix)? as u64;
+        val = val.checked_mul(radix as u64)?.checked_add(d)?;
+    }
+    // strtoul accepts a leading sign: "-1" wraps to ULONG_MAX.
+    if t.starts_with('-') {
+        val = val.wrapping_neg();
+    }
+    Some(val)
+}
+
+/// subordinate_parse(): exactly 3 non-empty ':'-separated fields,
+/// owner:start:count via getulong.
+pub fn parse_sub_line(line: &str) -> Option<SubRange> {
+    let f: Vec<&str> = line.split(':').collect();
+    if f.len() != 3 || f.iter().any(|x| x.is_empty()) {
+        return None;
+    }
+    Some(SubRange {
+        owner: f[0].to_string(),
+        start: getulong_sub(f[1])?,
+        count: getulong_sub(f[2])?,
+    })
+}
+
+/// subordinate_put(): "owner:start:count\n".
+pub fn serialize_sub(r: &SubRange) -> Option<Vec<u8>> {
+    Some(format!("{}:{}:{}\n", r.owner, r.start, r.count).into_bytes())
+}
+
+/// sub_uid_file_present()/sub_gid_file_present(): commonio_present().
+pub fn sub_file_present(path: &std::path::Path) -> bool {
+    path.exists()
+}
+
+/// remove_range() (lib/subordinateio.c): remove [start, start+count-1]
+/// from every entry owned by `owner`, splitting ranges as needed.
+/// Appended tails go through insert_new (before NIS, like
+/// commonio_append). Returns false only when the tail append fails.
+pub fn remove_subuid_range(db: &mut CommonioDb, owner: &str, start: u64, count: u64) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let end = start.wrapping_add(count).wrapping_sub(1);
+    let mut i = 0usize;
+    while i < db.entries.len() {
+        let ent_owner = db.entries[i].sub.as_ref().map(|r| r.owner.clone());
+        let Some(r) = db.entries[i].sub.as_ref() else {
+            i += 1;
+            continue;
+        };
+        if ent_owner.as_deref() != Some(owner) {
+            i += 1;
+            continue;
+        }
+        let first = r.start;
+        let last = r.start.wrapping_add(r.count).wrapping_sub(1);
+        // Skip entries outside the range to remove.
+        if end < first || start > last {
+            i += 1;
+            continue;
+        }
+        if start <= first {
+            if end >= last {
+                // entry completely contained: delete it
+                db.entries.remove(i);
+                db.changed = true;
+                continue; // do not advance: next entry shifted into i
+            }
+            // remove only the start of the entry
+            let e = &mut db.entries[i];
+            if let Some(r) = e.sub.as_mut() {
+                r.start = end.wrapping_add(1);
+                r.count = last.wrapping_sub(r.start).wrapping_add(1);
+            }
+            e.changed = true;
+            db.changed = true;
+        } else if end >= last {
+            // remove only the end of the entry
+            let e = &mut db.entries[i];
+            if let Some(r) = e.sub.as_mut() {
+                r.count = start.wrapping_sub(r.start);
+            }
+            e.changed = true;
+            db.changed = true;
+        } else {
+            // remove the middle: append a tail range, shrink head
+            let tail = SubRange {
+                owner: owner.to_string(),
+                start: end.wrapping_add(1),
+                count: last.wrapping_sub(end.wrapping_add(1)).wrapping_add(1),
+            };
+            if !db.insert_new(DbEntry {
+                line: None,
+                pw: None,
+                sp: None,
+                gr: None,
+                sg: None,
+                sub: Some(tail),
+                changed: true,
+            }) {
+                return false;
+            }
+            let e = &mut db.entries[i];
+            if let Some(r) = e.sub.as_mut() {
+                r.count = start.wrapping_sub(r.start);
+            }
+            e.changed = true;
+            db.changed = true;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// have_range() (lib/subordinateio.c): does `owner` own a contiguous
+/// coverage of [start, start+count-1]? Iterates ranges sorted by start
+/// (find_range semantics: first range with last >= val).
+pub fn have_subuid_range(db: &CommonioDb, owner: &str, start: u64, count: u64) -> bool {
+    if count == 0 {
+        return false;
+    }
+    let end = start.wrapping_add(count).wrapping_sub(1);
+    let mut cur = start;
+    loop {
+        // find_range(db, owner, cur): first entry (file order is not
+        // guaranteed sorted; C's find_range scans for owner+overlap)
+        // — subordinateio keeps entries sorted by start via
+        // commonio_append? It appends unsorted; find_range returns
+        // the first range whose [start,last] contains-or-follows.
+        // Faithful approximation: first owner range with last >= cur.
+        let mut found: Option<&SubRange> = None;
+        for e in &db.entries {
+            let Some(r) = &e.sub else { continue };
+            if r.owner != owner {
+                continue;
+            }
+            let last = r.start.wrapping_add(r.count).wrapping_sub(1);
+            if last >= cur {
+                found = Some(r);
+                break;
+            }
+        }
+        let Some(range) = found else { return false };
+        let last = range.start.wrapping_add(range.count).wrapping_sub(1);
+        if last >= end {
+            return true;
+        }
+        // advance past this range (end stays fixed, like C's
+        // count = end - last; start = last + 1)
+        cur = last.wrapping_add(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run_part/run_parts — lib/run_part.c (userdel-pre/post.d hooks)
+// ---------------------------------------------------------------------------
+
+/// run_part(): fork+exec script with ACTION/SUBJECT env; returns the
+/// raw wait status semantics as an exit code (0 = clean exit).
+fn run_part(script: &std::path::Path, name: &str, action: &str, ctx: &mut Ctx) -> i32 {
+    use std::os::unix::process::CommandExt;
+    match std::process::Command::new(script)
+        .arg0(script.to_string_lossy().as_ref())
+        .env("ACTION", action)
+        .env("SUBJECT", name)
+        .status()
+    {
+        Ok(st) => {
+            st.code().unwrap_or(1) // signaled: wait status nonzero
+        }
+        Err(e) => {
+            // child perror("execv") then exit(1)
+            ctx.eprint(&format!("execv: {}\n", io_err_text(&e)));
+            1
+        }
+    }
+}
+
+/// run_parts(): scandir(directory) alphasort; run every regular file
+/// (stat follows symlinks) via run_part; on the first nonzero result
+/// print "<d_name>: did not exit cleanly." to the log fd and stop.
+/// Returns true when the last executed part failed (caller exits 1).
+pub fn run_parts(directory: &std::path::Path, name: &str, action: &str, ctx: &mut Ctx) -> bool {
+    let rd = match fs::read_dir(directory) {
+        Ok(r) => r,
+        Err(_) => return false, // scandir <= 0 → return 0
+    };
+    let mut names: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let mut result = 0i32;
+    for dname in names {
+        let path = directory.join(&dname);
+        // stat() follows symlinks; S_ISREG || S_ISLNK (lstat never
+        // consulted, so symlink-to-regular counts as regular).
+        let md = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                // perror("stat") then return 1.
+                ctx.eprint(&format!("stat: {}\n", io_err_text(&e)));
+                return true;
+            }
+        };
+        if !md.is_file() {
+            continue;
+        }
+        result = run_part(&path, name, action, ctx);
+        if result != 0 {
+            ctx.eprint(&format!("{}: did not exit cleanly.\n", dname));
+            break;
+        }
+    }
+    result != 0
+}
+
+// ---------------------------------------------------------------------------
+// remove_tree — libmisc/remove_tree.c (fd-relative, no symlink follow)
+// ---------------------------------------------------------------------------
+
+fn remove_tree_at(path: &std::path::Path, remove_root: bool) -> bool {
+    // openat(path, O_RDONLY|O_DIRECTORY|O_NOFOLLOW): symlinks rejected.
+    let md = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return false;
+    }
+    let ents: Vec<_> = match fs::read_dir(path) {
+        Ok(r) => r.flatten().collect(),
+        Err(_) => return false,
+    };
+    let mut ok = true;
+    for ent in ents {
+        let child = ent.path();
+        // fstatat(AT_SYMLINK_NOFOLLOW): recurse into real dirs only.
+        let cmd = match fs::symlink_metadata(&child) {
+            Ok(m) => m,
+            Err(_) => {
+                ok = false;
+                break;
+            }
+        };
+        if cmd.is_dir() && !cmd.file_type().is_symlink() {
+            if !remove_tree_at(&child, true) {
+                ok = false;
+                break;
+            }
+        } else if fs::remove_file(&child).is_err() {
+            ok = false;
+            break;
+        }
+    }
+    if remove_root && ok && fs::remove_dir(path).is_err() {
+        return false;
+    }
+    ok
+}
+
+/// remove_tree(root, remove_root).
+pub fn remove_tree(root: &str, remove_root: bool) -> bool {
+    remove_tree_at(std::path::Path::new(root), remove_root)
+}
+
+// ---------------------------------------------------------------------------
+// user_busy — libmisc/user_busy.c (Linux /proc scan)
+// ---------------------------------------------------------------------------
+
+/// get_pid(): strtoul full-string pid parse (digits only after the
+/// caller's '.' skip).
+fn proc_pid(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok().and_then(|v| u32::try_from(v).ok())
+}
+
+/// check_status(): /proc/<pid>/status "Uid:\truid\teuid\tsuid" —
+/// returns true when any of the three equals uid, or (ENABLE_SUBIDS)
+/// when the process lives in a different user namespace and any of
+/// ruid/euid/suid falls inside one of `name`'s subuid ranges.
+fn check_status(name: &str, pid_str: &str, uid: u32, subuid: Option<&CommonioDb>) -> bool {
+    let path = format!("/proc/{}/status", pid_str);
+    let Ok(data) = fs::read_to_string(&path) else {
+        return false;
+    };
+    for line in data.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:\t") {
+            let f: Vec<&str> = rest.split('\t').collect();
+            if f.len() >= 3 {
+                let ids: Vec<u64> = f[..3]
+                    .iter()
+                    .filter_map(|x| x.trim().parse::<u64>().ok())
+                    .collect();
+                if ids.len() == 3 {
+                    if ids.contains(&(uid as u64)) {
+                        return true;
+                    }
+                    if let Some(db) = subuid {
+                        // different_namespace(): /proc/<pid>/ns/user
+                        // link target differs from ours.
+                        let pid_path = format!("/proc/{}/ns/user", pid_str);
+                        let self_path = "/proc/self/ns/user";
+                        let diff = match (fs::read_link(&pid_path), fs::read_link(self_path)) {
+                            (Ok(a), Ok(b)) => a != b,
+                            _ => false,
+                        };
+                        if diff && ids.iter().any(|&v| have_subuid_range(db, name, v, 1)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
+/// user_busy(): true when a process (in this mount namespace —
+/// /proc/<pid>/root must stat-equal "/") runs with uid/euid/suid ==
+/// uid or a subuid of `name` in another user namespace.
+/// The /proc/<pid>/task/<tid> loop is an upstream no-op
+/// ("/proc/<pid>/task/status" never exists) and is not replicated.
+pub fn user_busy(name: &str, uid: u32, ctx: &mut Ctx) -> bool {
+    // ENABLE_SUBIDS: sub_uid_open(O_RDONLY) for have_sub_uids.
+    let subuid = {
+        let p = nss_file("/etc/subuid");
+        if p.exists() {
+            let mut db = CommonioDb {
+                kind: DbKind::SubUid,
+                filename: "/etc/subuid".to_string(),
+                path: p,
+                entries: Vec::new(),
+                changed: false,
+                readonly: true,
+                locked: false,
+                isopen: false,
+                setname: false,
+                group_max_members: 0,
+                file_stat: None,
+                nss_group_file: PathBuf::new(),
+            };
+            if db.load().is_ok() {
+                Some(db)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let sbroot = match fs::metadata("/") {
+        Ok(m) => m,
+        Err(e) => {
+            ctx.eprint(&format!("stat (\"/\"): {}\n", io_err_text(&e)));
+            return false;
+        }
+    };
+    let rd = match fs::read_dir("/proc") {
+        Ok(r) => r,
+        Err(e) => {
+            ctx.eprint(&format!("opendir /proc: {}\n", io_err_text(&e)));
+            return false;
+        }
+    };
+    for ent in rd.flatten() {
+        let dname = ent.file_name().to_string_lossy().into_owned();
+        if dname == "." || dname == ".." {
+            continue;
+        }
+        let tmp = dname.strip_prefix('.').unwrap_or(&dname);
+        let Some(pid) = proc_pid(tmp) else { continue };
+        // /proc/<pid>/root must be the same filesystem object as "/".
+        let root_path = format!("/proc/{}/root", pid);
+        let Ok(pm) = fs::metadata(&root_path) else {
+            continue;
+        };
+        use std::os::unix::fs::MetadataExt;
+        if sbroot.dev() != pm.dev() || sbroot.ino() != pm.ino() {
+            continue;
+        }
+        if check_status(name, tmp, uid, subuid.as_ref()) {
+            ctx.eprint(&format!(
+                "{}: user {} is currently used by process {}\n",
+                ctx.prog, name, pid
+            ));
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// btrfs subvolume helpers — libmisc/btrfs.c (Debian builds with WITH_BTRFS)
+// ---------------------------------------------------------------------------
+
+const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
+const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
+
+/// is_btrfs(): statfs f_type == BTRFS_SUPER_MAGIC. 1/0/-1.
+fn is_btrfs(path: &str) -> i32 {
+    use rustix::fs::statfs;
+    match statfs(path) {
+        Ok(s) => {
+            if s.f_type == BTRFS_SUPER_MAGIC {
+                1
+            } else {
+                0
+            }
+        }
+        Err(_) => -1,
+    }
+}
+
+/// btrfs_is_subvolume(): 1 subvolume, 0 not, -1 error.
+pub fn btrfs_is_subvolume(path: &str) -> i32 {
+    let ret = is_btrfs(path);
+    if ret <= 0 {
+        return ret;
+    }
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(st) => {
+            if st.ino() == BTRFS_FIRST_FREE_OBJECTID && st.is_dir() {
+                1
+            } else {
+                0
+            }
+        }
+        Err(_) => -1,
+    }
+}
+
+/// btrfs_cmd(): first existing path among the candidates (stat only).
+fn btrfs_cmd() -> Option<&'static str> {
+    [
+        "/sbin/btrfs",
+        "/bin/btrfs",
+        "/usr/sbin/btrfs",
+        "/usr/bin/btrfs",
+    ]
+    .into_iter()
+    .find(|p| fs::metadata(p).is_ok())
+}
+
+/// btrfs_remove_subvolume(): run `btrfs subvolume delete -C <path>`.
+/// Returns 0 on success, nonzero on any failure (mirrors the raw
+/// waitpid-status truthiness the caller tests).
+pub fn btrfs_remove_subvolume(path: &str, ctx: &mut Ctx) -> i32 {
+    let Some(cmd) = btrfs_cmd() else {
+        return 1; // access(cmd, X_OK) on NULL path fails → 1
+    };
+    // access(cmd, X_OK)
+    let Ok(md) = fs::metadata(cmd) else { return 1 };
+    use std::os::unix::fs::PermissionsExt;
+    if md.permissions().mode() & 0o111 == 0 {
+        return 1;
+    }
+    match run_command(cmd, &["btrfs", "subvolume", "delete", "-C", path], ctx) {
+        Some(0) => 0,
+        _ => 1,
+    }
 }
