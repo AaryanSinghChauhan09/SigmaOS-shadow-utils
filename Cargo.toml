@@ -1,0 +1,32 @@
+[package]
+name = "SigmaOS-shadow-utils"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "shadow-utils inspection tools: nologin, expiry, faillog, lastlog"
+
+[lib]
+name = "shadow_utils"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nologin"
+path = "src/bin/nologin.rs"
+
+[[bin]]
+name = "expiry"
+path = "src/bin/expiry.rs"
+
+[[bin]]
+name = "faillog"
+path = "src/bin/faillog.rs"
+
+[[bin]]
+name = "lastlog"
+path = "src/bin/lastlog.rs"
+
+[dependencies]
+chrono = "0.4"
+rustix = { version = "1", features = ["process", "thread"] }
+
+[workspace]
