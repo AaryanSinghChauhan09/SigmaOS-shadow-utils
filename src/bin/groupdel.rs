@@ -194,8 +194,8 @@ fn main() -> ExitCode {
 
     // ---- is_shadow_grp = sgr_file_present() (pre-extrausers dbs) ----
     let login_defs = login_defs_path(&root);
-    let is_shadow_grp =
-        getdef_bool("FORCE_SHADOW", &login_defs) || under_root(&root, "/etc/gshadow").exists();
+    let (_, def_sgr_path) = prefixed_db_path(&root, "/etc/gshadow");
+    let is_shadow_grp = getdef_bool("FORCE_SHADOW", &login_defs) || def_sgr_path.exists();
 
     // ---- quick existence check: prefix_getgrnam ----
     let Some(grp) = prefix_getgrnam(&group_name, &root) else {
