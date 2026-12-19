@@ -63,3 +63,7 @@ chage + 82 pwck/grpck + 240 conv cases byte-identical (stdout/stderr/
 rc plus resulting file bytes incl. modes) covering -R chroot fixtures,
 u32-boundary shadow fields, non-root permission paths, O_CREAT file
 creation, orphan/duplicate entries, and error paths.
+
+## Repository Skill
+
+- Read `.agents/skills/sigmaos-shadow-utils-maintenance/SKILL.md` before changing code, tests, manifests, or documentation.
