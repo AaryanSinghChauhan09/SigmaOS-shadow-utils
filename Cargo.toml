@@ -57,3 +57,11 @@ path = "src/bin/grpconv.rs"
 [[bin]]
 name = "grpunconv"
 path = "src/bin/grpunconv.rs"
+
+[[bin]]
+name = "id"
+path = "src/bin/id.rs"
+
+[[bin]]
+name = "groups"
+path = "src/bin/groups.rs"

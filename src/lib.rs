@@ -2968,3 +2968,361 @@ fn serialize_entry_full(e: &DbEntry) -> Option<Vec<u8>> {
         serialize_entry(e)
     }
 }
+
+// ---------------------------------------------------------------------------
+// NSS files backend — glibc nss_files parsing for getpwnam/getpwuid/
+// getgrnam/getgrgid/getgrent, plus the nss-systemd overflow synthesis.
+// Used by id(1)/groups(1)/groupmems(8)-style tools. This intentionally does
+// NOT reuse parse_passwd_line/parse_group_line: those model the shadow
+// library's sgetpwent/sgetgrent (exact-colon-count rules, stale-field
+// quirks), while glibc's NSS parsers are field-positional and lenient.
+// ---------------------------------------------------------------------------
+
+/// strtoul(s, &end, 10) constrained to uid_t/gid_t: skips leading
+/// isspace, optional '+'/'-', decimal digits, the whole field must be
+/// consumed, result must fit u32. strtoul wraps negatives modulo 2^64
+/// and saturates on overflow, so "-5" is huge (reject) while "-0" is 0.
+fn nss_num(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let neg = i < b.len() && b[i] == b'-';
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let ds = i;
+    let mut val: u128 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        val = val.saturating_mul(10).saturating_add((b[i] - b'0') as u128);
+        if val > u64::MAX as u128 {
+            val = u64::MAX as u128; // strtoul saturates at ULONG_MAX
+        }
+        i += 1;
+    }
+    if i == ds || i != b.len() {
+        return None;
+    }
+    let v = if neg {
+        // C negation in unsigned arithmetic: (0 - val) mod 2^64.
+        (0u64.wrapping_sub(val as u64)) as u128
+    } else {
+        val
+    };
+    if v > u32::MAX as u128 {
+        return None;
+    }
+    Some(v as u32)
+}
+
+/// nss_files passwd parser: name:passwd:uid:gid:gecos:dir:shell.
+/// Positional fields; trailing fields may be missing (empty); extra
+/// fields beyond shell are ignored. '+'/'-' NIS lines are skipped.
+/// uid and gid are required and must parse via nss_num.
+pub fn parse_nss_passwd_line(line: &str) -> Option<PasswdEntry> {
+    if line.starts_with('+') || line.starts_with('-') || line.is_empty() {
+        return None;
+    }
+    let fields: Vec<&str> = line.split(':').collect();
+    if fields.len() < 4 {
+        return None;
+    }
+    let uid = nss_num(fields[2])?;
+    let gid = nss_num(fields[3])?;
+    Some(PasswdEntry {
+        name: fields[0].to_string(),
+        passwd: fields[1].to_string(),
+        uid,
+        gid,
+        gecos: fields.get(4).unwrap_or(&"").to_string(),
+        dir: fields.get(5).unwrap_or(&"").to_string(),
+        shell: fields.get(6).unwrap_or(&"").to_string(),
+    })
+}
+
+/// getpwent() files iteration: file order, unparseable/NIS lines skipped.
+pub fn read_nss_passwd(path: &Path) -> Vec<PasswdEntry> {
+    let Ok(data) = fs::read(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for raw in data.split(|&b| b == b'\n') {
+        if raw.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(raw);
+        let line = line.strip_suffix('\r').unwrap_or(&line);
+        if let Some(e) = parse_nss_passwd_line(line) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// nss_files group parser: name:passwd:gid:members where members is the
+/// remainder of the line after the third colon (colons inside it stay
+/// part of the member text) split on commas with empty elements
+/// dropped. Needs at least name:passwd:gid (two colons).
+pub fn parse_nss_group_line(line: &str) -> Option<GrpEntry> {
+    if line.starts_with('+') || line.starts_with('-') || line.is_empty() {
+        return None;
+    }
+    let mut it = line.splitn(4, ':');
+    let name = it.next()?;
+    let passwd = it.next()?;
+    let gidf = it.next()?;
+    if name.is_empty() {
+        return None;
+    }
+    let gid = nss_num(gidf)?;
+    let memstr = it.next().unwrap_or("");
+    let mem: Vec<String> = memstr
+        .split(',')
+        .filter(|m| !m.is_empty())
+        .map(|m| m.to_string())
+        .collect();
+    Some(GrpEntry {
+        name: name.to_string(),
+        passwd: passwd.to_string(),
+        gid,
+        mem,
+    })
+}
+
+/// getgrent() files iteration: file order, unparseable/NIS lines skipped.
+pub fn read_nss_group(path: &Path) -> Vec<GrpEntry> {
+    let Ok(data) = fs::read(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for raw in data.split(|&b| b == b'\n') {
+        if raw.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(raw);
+        let line = line.strip_suffix('\r').unwrap_or(&line);
+        if let Some(e) = parse_nss_group_line(line) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Ordered module list for an NSS database from /etc/nsswitch.conf
+/// (`db: mod1 mod2 ...`). Missing file or missing db line → ["files"],
+/// matching glibc's default.
+fn nss_modules(db: &str) -> Vec<String> {
+    let Ok(conf) = fs::read_to_string("/etc/nsswitch.conf") else {
+        return vec!["files".to_string()];
+    };
+    for line in conf.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix(db) {
+            if let Some(rest) = rest.strip_prefix(':') {
+                let mods: Vec<String> = rest
+                    .split_whitespace()
+                    .map(|m| m.trim_matches(['[', ']']).to_string())
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                if !mods.is_empty() {
+                    return mods;
+                }
+            }
+        }
+    }
+    vec!["files".to_string()]
+}
+
+/// nss-systemd synthesizes the root and overflow identities when the
+/// files backend misses: getpwnam("root")/getpwuid(0) →
+/// `root:x:0:0:Super User:/root:/usr/bin/bash`, getpwnam("nobody")/
+/// getpwuid(OVERFLOW_UID=65534) → `nobody:!*:65534:65534:Kernel Overflow
+/// User:/:/usr/sbin/nologin`; likewise getgrnam/getgrgid for
+/// "root"/0 → `root:x:0:` and "nogroup"/65534 → `nogroup:!*:65534:`.
+fn nss_systemd_synth_passwd(name: Option<&str>, uid: Option<u32>) -> Option<PasswdEntry> {
+    let root = match (name, uid) {
+        (Some(n), _) => n == "root",
+        (None, Some(u)) => u == 0,
+        _ => false,
+    };
+    if root {
+        return Some(PasswdEntry {
+            name: "root".to_string(),
+            passwd: "x".to_string(),
+            uid: 0,
+            gid: 0,
+            gecos: "Super User".to_string(),
+            dir: "/root".to_string(),
+            shell: "/usr/bin/bash".to_string(),
+        });
+    }
+    let hit = match (name, uid) {
+        (Some(n), _) => n == "nobody",
+        (None, Some(u)) => u == 65534,
+        _ => false,
+    };
+    if !hit {
+        return None;
+    }
+    Some(PasswdEntry {
+        name: "nobody".to_string(),
+        passwd: "!*".to_string(),
+        uid: 65534,
+        gid: 65534,
+        gecos: "Kernel Overflow User".to_string(),
+        dir: "/".to_string(),
+        shell: "/usr/sbin/nologin".to_string(),
+    })
+}
+
+fn nss_systemd_synth_group(name: Option<&str>, gid: Option<u32>) -> Option<GrpEntry> {
+    let root = match (name, gid) {
+        (Some(n), _) => n == "root",
+        (None, Some(g)) => g == 0,
+        _ => false,
+    };
+    if root {
+        return Some(GrpEntry {
+            name: "root".to_string(),
+            passwd: "x".to_string(),
+            gid: 0,
+            mem: Vec::new(),
+        });
+    }
+    let hit = match (name, gid) {
+        (Some(n), _) => n == "nogroup",
+        (None, Some(g)) => g == 65534,
+        _ => false,
+    };
+    if !hit {
+        return None;
+    }
+    Some(GrpEntry {
+        name: "nogroup".to_string(),
+        passwd: "!*".to_string(),
+        gid: 65534,
+        mem: Vec::new(),
+    })
+}
+
+/// NSS getpwnam(): walk the passwd module list in nsswitch.conf order;
+/// "files" scans /etc/passwd, "systemd" applies overflow synthesis.
+/// Unknown modules are treated as misses (ldap/sssd/etc. unsupported).
+pub fn nss_getpwnam(name: &str) -> Option<PasswdEntry> {
+    for m in nss_modules("passwd") {
+        match m.as_str() {
+            "files" => {
+                if let Some(e) = read_nss_passwd(Path::new("/etc/passwd"))
+                    .into_iter()
+                    .find(|e| e.name == name)
+                {
+                    return Some(e);
+                }
+            }
+            "systemd" => {
+                if let Some(e) = nss_systemd_synth_passwd(Some(name), None) {
+                    return Some(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// NSS getpwuid().
+pub fn nss_getpwuid(uid: u32) -> Option<PasswdEntry> {
+    for m in nss_modules("passwd") {
+        match m.as_str() {
+            "files" => {
+                if let Some(e) = read_nss_passwd(Path::new("/etc/passwd"))
+                    .into_iter()
+                    .find(|e| e.uid == uid)
+                {
+                    return Some(e);
+                }
+            }
+            "systemd" => {
+                if let Some(e) = nss_systemd_synth_passwd(None, Some(uid)) {
+                    return Some(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// NSS getgrnam().
+pub fn nss_getgrnam(name: &str) -> Option<GrpEntry> {
+    for m in nss_modules("group") {
+        match m.as_str() {
+            "files" => {
+                if let Some(e) = read_nss_group(Path::new("/etc/group"))
+                    .into_iter()
+                    .find(|e| e.name == name)
+                {
+                    return Some(e);
+                }
+            }
+            "systemd" => {
+                if let Some(e) = nss_systemd_synth_group(Some(name), None) {
+                    return Some(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// NSS getgrgid().
+pub fn nss_getgrgid(gid: u32) -> Option<GrpEntry> {
+    for m in nss_modules("group") {
+        match m.as_str() {
+            "files" => {
+                if let Some(e) = read_nss_group(Path::new("/etc/group"))
+                    .into_iter()
+                    .find(|e| e.gid == gid)
+                {
+                    return Some(e);
+                }
+            }
+            "systemd" => {
+                if let Some(e) = nss_systemd_synth_group(None, Some(gid)) {
+                    return Some(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// NSS getgrent() iteration: only the "files" module enumerates; other
+/// modules (systemd synthesizes lookups only, ldap/sssd unsupported)
+/// contribute nothing. File order preserved.
+pub fn nss_getgrent_all() -> Vec<GrpEntry> {
+    if nss_modules("group").iter().any(|m| m == "files") {
+        read_nss_group(Path::new("/etc/group"))
+    } else {
+        Vec::new()
+    }
+}
+
+/// getgroups(2) wrapper: Ok(vec) or Err (mirrors ngroups == -1).
+pub fn my_groups() -> std::io::Result<Vec<u32>> {
+    rustix::process::getgroups()
+        .map(|v| v.into_iter().map(|g| g.as_raw()).collect::<Vec<u32>>())
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+}
+
+/// geteuid()/getegid() raw values.
+pub fn my_euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+pub fn my_egid() -> u32 {
+    rustix::process::getegid().as_raw()
+}
