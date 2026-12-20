@@ -1643,3 +1643,15 @@ pub fn strtoday(s: &str, utc: bool) -> i64 {
         None => -2,
     }
 }
+
+/// date_to_str() (libmisc/date_to_str.c): "never" for negative dates,
+/// else "%Y-%m-%d" of the UTC-broken-down time (gmtime).
+pub fn date_to_str(date: i64) -> String {
+    if date < 0 {
+        return "never".to_string();
+    }
+    match Utc.timestamp_opt(date, 0).single() {
+        Some(dt) => dt.format("%Y-%m-%d").to_string(),
+        None => format!("time_t: {}", date as u64),
+    }
+}

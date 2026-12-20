@@ -18,10 +18,10 @@ lookup (getdef_ulong), Debian 4ubuntu3.4 process_root_flag — a full
 getopt_long pass over the tool's own specs that prints each diagnostic
 once, then process_flags' second pass prints them again (lazy Getopt
 iterator preserves early-exit truncation); `-R` file access resolves
-under the root dir except vipw, userdel and useradd, which perform a real
-chroot(2) so subprocesses (editor, run_parts hooks, zsysctl, btrfs,
-NSS) see chroot paths (times render UTC inside a chroot like the real
-tools do without /etc/localtime), chkname numeric/hex/
+under the root dir except vipw, userdel, useradd and chage, which perform
+a real chroot(2) so subprocesses (editor, run_parts hooks, zsysctl,
+btrfs, NSS) see chroot paths (times render UTC inside a chroot like the
+real tools do without /etc/localtime), chkname numeric/hex/
 octal name rejection, 0440 default modes for new [g]shadow files,
 getopt_long emulation (argv[0]-verbatim getopt diagnostics, basename
 elsewhere), and C-stdio stdout/stderr buffering order (stderr first on
@@ -35,11 +35,16 @@ merged captures).
 - `lastlog`: /var/log/lastlog records are the Debian 292-byte layout
   (int32 ll_time + char[32] ll_line + char[256] ll_host) — verified against
   the installed binary's read() size, NOT the naive 296-byte utmp struct.
-- `chage`: read-only `-l/--list` aging report only (write modes
-  unimplemented). Replicates the getopt/`-l` conflict ordering,
-  non-root self-list permission check, `-R` chroot, `never` /
-  `password must be changed` / `time_t:` branches, and the `changed`
-  variable quirk (huge lstchgdate leaves it 0).
+- `chage`: full port — read-only `-l/--list` aging report plus write
+  modes `-d/-E/-I/-m/-M/-W` and interactive new_fields() when no field
+  flag is given. Write mode locks both dbs via commonio_lock, drops to
+  real uid/gid after open (setreuid/setregid), and update_age() creates
+  a missing shadow entry (passwd hash moves to shadow, passwd becomes
+  "x"); close_files commits shadow then passwd. Replicates the getopt/
+  `-l` conflict ordering, non-root permission checks, `-R` chroot,
+  `never` / `password must be changed` / `time_t:` branches, the
+  `changed` variable quirk (huge lstchgdate leaves it 0), and int32
+  wrap of displayed aging values.
 - `pwconv`/`pwunconv`/`grpconv`/`grpunconv`: shadow<->normal converters.
   CommonioDb gained load_create() (O_CREAT+ENOENT -> empty db, file
   created at commit only when changed), file_stat snapshot for
@@ -66,7 +71,7 @@ Parser fidelity notes (verified empirically):
   implementation on 40+ inputs in both TZ modes.
 
 Differential-verified vs Debian shadow 4.13+dfsg1-4ubuntu3.4: 87 +
-72 chage + 82 pwck/grpck + 240 conv + 36 vipw/vigr + 45 NSS +
+140 chage + 82 pwck/grpck + 240 conv + 36 vipw/vigr + 45 NSS +
 42 groupadd + 35 groupdel + 49 groupmod + 54 userdel +
 55 useradd cases byte-identical (stdout/stderr/rc plus resulting file bytes incl.
 modes) covering -R chroot fixtures, u32-boundary shadow fields,

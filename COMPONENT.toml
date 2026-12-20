@@ -3,7 +3,7 @@ name = "SigmaOS-shadow-utils"
 tier = 3
 stability = "beta"
 language = "rust"
-description = "shadow-utils tools: nologin, expiry, faillog, lastlog, chage -l, pwck, grpck, pwconv/pwunconv, grpconv/grpunconv, id, groups, vipw/vigr, groupadd, groupdel, groupmod, userdel, useradd — faithful ports of Debian shadow 4.13 (4ubuntu3.4) semantics"
+description = "shadow-utils tools: nologin, expiry, faillog, lastlog, chage, pwck, grpck, pwconv/pwunconv, grpconv/grpunconv, id, groups, vipw/vigr, groupadd, groupdel, groupmod, userdel, useradd — faithful ports of Debian shadow 4.13 (4ubuntu3.4) semantics"
 upstream = []
 
 [contract]
@@ -12,5 +12,5 @@ depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "cargo test + 743 differential cases vs shadow 4.13 (byte-identical stdout/stderr/rc and resulting database file bytes; NSS tools verified under user+mount namespaces with fixture /etc/passwd|group|nsswitch.conf)"
-next_milestone = "chage write modes; usermod family (PAM/crypt-dependent)"
+test_evidence = "cargo test + 811 differential cases vs shadow 4.13 (byte-identical stdout/stderr/rc and resulting database file bytes; NSS tools verified under user+mount namespaces with fixture /etc/passwd|group|nsswitch.conf)"
+next_milestone = "usermod/passwd family (PAM/crypt-dependent)"

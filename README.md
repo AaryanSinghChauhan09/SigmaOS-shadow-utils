@@ -8,7 +8,7 @@ Faithful Rust ports of the shadow-utils account tools:
 | `expiry` | shadow expiry(8) | password-expiry check (`-c`) and forced change (`-f`) |
 | `faillog` | shadow faillog(8) | failed-login counters in /var/log/faillog |
 | `lastlog` | shadow lastlog(8) | last-login records in /var/log/lastlog |
-| `chage` | shadow chage(8) | `-l` aging report (`-i` ISO dates, `-R` chroot) |
+| `chage` | shadow chage(8) | `-l` aging report, `-d/-E/-I/-m/-M/-W` writes, interactive edit, `-R` chroot |
 | `pwck` | shadow pwck(8) | /etc/passwd+/etc/shadow consistency checker |
 | `grpck` | shadow grpck(8) | /etc/group+/etc/gshadow consistency checker |
 | `pwconv` | shadow pwconv(8) | move passwords from /etc/passwd to /etc/shadow |
@@ -28,8 +28,9 @@ The inspection/write tools replicate Debian shadow 4.13+dfsg1
 (4ubuntu3.4) parsing (sgetspent/sgetpwent/sgetgrent/sgetsgent),
 option handling — including Debian's getopt-based process_root_flag
 that produces each getopt diagnostic twice (once per parse pass) —
-`-R/--root` chroot semantics (vipw performs a real chroot(2) so the
-editor subprocess sees chroot paths), login.defs lookups, the commonio
+`-R/--root` chroot semantics (vipw, userdel, useradd and chage perform a
+real chroot(2) so subprocesses and lock files see chroot paths),
+login.defs lookups, the commonio
 lock/update/commit protocol, chkname numeric/hex/octal name rejection,
 0440 default modes for new [g]shadow files, exit codes, and diagnostic
 text. `id`/`groups` replicate the glibc NSS files backend
