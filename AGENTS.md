@@ -88,6 +88,26 @@ entries, getopt double-diagnostics, and error paths.
   semantics) — get_groups() legitimately opens+closes the group db
   before open_files() reopens it; readonly is reset on reload.
 
+- `src/crypt.rs`: pure-Rust libxcrypt 4.4.36 `crypt(3)` port (no FFI,
+  `#![forbid(unsafe_code)]` safe) covering DES/bigcrypt/bsdicrypt,
+  md5crypt, sha256crypt, sha512crypt — the set shadow's
+  crypt_make_salt can emit on a default Debian login.defs. Faithful to
+  lib/crypt.c do_crypt: global badsalt rejection (bytes <=0x20, >=0x7f,
+  `! * : ; \` anywhere in the setting), 512-byte passphrase cap,
+  "*0"/"*1" failure tokens, libxcrypt-strict rounds= parsing
+  (1000..=999999999, no leading zero/sign), md5crypt's `*result='\0'`
+  before the bit loop, sha512's 128-bit length padding at offset 112.
+  bcrypt/yescrypt/scrypt/NT/sunmd5/sha1crypt prefixes are recognised
+  but yield "*0" — documented divergence for valid hashes of those
+  types (unreachable via crypt_make_salt defaults). Verified
+  byte-identical vs the system libxcrypt over a 2072-case matrix
+  (only the 6 bcrypt/yescrypt cases diverge). Also ports
+  crypt_make_salt (ENCRYPT_METHOD/MD5_CRYPT_ENAB selection,
+  SHA_CRYPT_MIN/MAX_ROUNDS + shadow_random bias, crypt_gensalt
+  formats: $6$+16 chars, $1$+8, DES 2 chars) and pw_encrypt's
+  "crypt method not supported" stderr+exit(1) path. getdef_long()
+  added to lib.rs (no int32 clamp, unlike getdef_num).
+
 Debian 4ubuntu3.4 delta notes (oracle upgraded mid-port):
 
 - process_root_flag is getopt-based: one full pass printing every

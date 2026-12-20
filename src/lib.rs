@@ -6,6 +6,8 @@
 //! lib/get_uid.c and lib/get_gid.c semantics so malformed database lines
 //! are accepted/rejected exactly like the reference implementation.
 
+pub mod crypt;
+mod crypt_des_tables;
 pub mod getdate;
 
 use std::fs;
@@ -1478,6 +1480,22 @@ pub fn getdef_bool(item: &str, login_defs: &Path) -> bool {
     match def_value(item, login_defs) {
         Some(v) => v.eq_ignore_ascii_case("yes"),
         None => false,
+    }
+}
+
+/// getdef_long(): getlong parse with no int32 clamp (unlike getdef_num);
+/// on failure prints the "configuration error" diagnostic to stderr
+/// (shadow_logfd == stderr in the acct tools) and returns dflt.
+pub fn getdef_long(item: &str, login_defs: &Path, dflt: i64) -> i64 {
+    let Some(v) = def_value(item, login_defs) else {
+        return dflt;
+    };
+    match getlong(&v) {
+        Some(n) => n,
+        None => {
+            eprint!("configuration error - cannot parse {} value: '{}'", item, v);
+            dflt
+        }
     }
 }
 
