@@ -23,6 +23,7 @@ Faithful Rust ports of the shadow-utils account tools:
 | `groupmod` | shadow groupmod(8) | modify groups: `-n` rename, `-g` gid (+passwd primary-group rewrite), `-p` password, `-U`/`-a` members, `-P` prefix |
 | `userdel` | shadow userdel(8) | delete users: `-f`/`-r`/`-Z`, group+gshadow membership sweep, USERGROUPS_ENAB usergroup removal, subuid/subgid range removal, home+mailbox removal (btrfs-subvolume aware), zsysctl dissociate, USERDEL_CMD, userdel-pre/post.d hooks, `--extrausers`, `-P` prefix; `-R` performs a real chroot(2) |
 | `useradd` | shadow useradd(8) | create users: `-b/-e/-f/-g/-G/-k/-K/-m/-M/-N/-o/-r/-s/-u/-U/-D/-F/-P`, defaults file (`-D` show/set), home+skel copy, mail spool, subuid/subgid allocation, useradd-pre/post.d hooks, zsysctl, btrfs subvolumes, `--extrausers`; `-R` performs a real chroot(2) |
+| `gpasswd` | shadow gpasswd(8) | group admin: `-a`/`-d` members, `-M` member list, `-A` administrators, `-r`/`-R` password remove/restrict, interactive password change (getpass + crypt(3)); `-Q` chroot, `--extrausers` |
 
 The inspection/write tools replicate Debian shadow 4.13+dfsg1
 (4ubuntu3.4) parsing (sgetspent/sgetpwent/sgetgrent/sgetsgent),

@@ -73,7 +73,7 @@ Parser fidelity notes (verified empirically):
 Differential-verified vs Debian shadow 4.13+dfsg1-4ubuntu3.4: 87 +
 140 chage + 82 pwck/grpck + 240 conv + 36 vipw/vigr + 45 NSS +
 42 groupadd + 35 groupdel + 49 groupmod + 54 userdel +
-55 useradd cases byte-identical (stdout/stderr/rc plus resulting file bytes incl.
+55 useradd + 80 gpasswd cases byte-identical (stdout/stderr/rc plus resulting file bytes incl.
 modes) covering -R chroot fixtures, u32-boundary shadow fields,
 non-root permission paths, O_CREAT file creation, orphan/duplicate
 entries, getopt double-diagnostics, and error paths.
@@ -87,6 +87,23 @@ entries, getopt double-diagnostics, and error paths.
   commonio_unlock() commits pending changes (commonio_close
   semantics) — get_groups() legitimately opens+closes the group db
   before open_files() reopens it; readonly is reset on reload.
+
+- `gpasswd`: full port — -a/-d/-M/-A/-r/-R member/admin/password ops,
+  interactive change_passwd (glibc getpass: /dev/tty w+ce else
+  stdin/stderr, ECHO|ISIG off via TCSAFLUSH, stdio-buffered getline so
+  piped lines survive the next call's flush — STDIN_PENDING persists
+  across calls like stdin's FILE buffer), setuid(0)+pwd_init output
+  stage, gr/sgr lock+open+update+close, nscd/sss flush. Debian drops
+  upstream's -g no-op flag ("invalid option" x2 across both getopt
+  passes). --extrausers is long-only and switches ONLY the group/gshadow
+  db paths to /var/lib/extrausers/ (is_shadowgrp still checks
+  /etc/gshadow; no debug prints, unlike groupadd). commonio_unlock_discard
+  added for C's failure-path semantics (readonly=true discards staged
+  changes; commonio_close is the only writer). Non-root check_perms
+  paths are code-reviewed but not differentially exercised (no uid
+  mapping available in the test userns). Interactive path verified via
+  a deterministic pty driver: prompts/CRLF/"They don't match"/"Try again
+  later" byte-identical, hashes verify against crypt(3).
 
 - `src/crypt.rs`: pure-Rust libxcrypt 4.4.36 `crypt(3)` port (no FFI,
   `#![forbid(unsafe_code)]` safe) covering DES/bigcrypt/bsdicrypt,

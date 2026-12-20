@@ -73,3 +73,7 @@ path = "src/bin/vipw.rs"
 [[bin]]
 name = "useradd"
 path = "src/bin/useradd.rs"
+
+[[bin]]
+name = "gpasswd"
+path = "src/bin/gpasswd.rs"

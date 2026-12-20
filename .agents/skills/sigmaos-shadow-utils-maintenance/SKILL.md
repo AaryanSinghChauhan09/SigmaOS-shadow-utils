@@ -14,8 +14,8 @@ Use this skill whenever modifying `SigmaOS-shadow-utils` code, manifests, tests,
 - **Rust Safety Guard (`#![forbid(unsafe_code)]`):** Yes
 - **Provides:** `sigmaos-nologin`, `sigmaos-expiry`, `sigmaos-faillog`, `sigmaos-lastlog`, `nologin`, `vipw`, `vigr`, `expiry`, `faillog`, `lastlog`, `sigmaos-chage`, `chage`, `pwck`, `grpck`, `pwconv`, `pwunconv`, `grpconv`, `grpunconv`, `id`, `groups`
 - **Depends On:** None declared
-- **Test Evidence:** cargo test + 562 differential cases vs Debian shadow 4.13+dfsg1-4ubuntu3.4 (byte-identical stdout/stderr/rc and resulting database file bytes; NSS tools verified under user+mount namespaces with fixture /etc/passwd|group|nsswitch.conf)
-- **Next Milestone:** chage write modes (get_date port) or useradd/usermod family (PAM/crypt-dependent tools deferred)
+- **Test Evidence:** cargo test + 891 differential cases vs Debian shadow 4.13+dfsg1-4ubuntu3.4 (byte-identical stdout/stderr/rc and resulting database file bytes; NSS tools verified under user+mount namespaces with fixture /etc/passwd|group|nsswitch.conf)
+- **Next Milestone:** usermod/passwd/chpasswd family (PAM-dependent paths deferred)
 
 ## 2. Source of Truth
 

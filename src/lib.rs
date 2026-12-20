@@ -2664,6 +2664,15 @@ pub fn commonio_unlock(db: &mut CommonioDb, ctx: &mut Ctx) -> bool {
     false
 }
 
+/// commonio_unlock() faithful semantics: C forces `readonly = true`
+/// then commonio_close()s, so staged changes are DISCARDED (only
+/// commonio_close() writes). Use on failure/cleanup paths; for the
+/// commit-then-unlock sequence call `commit()` then `commonio_unlock`.
+pub fn commonio_unlock_discard(db: &mut CommonioDb, ctx: &mut Ctx) -> bool {
+    db.readonly = true;
+    commonio_unlock(db, ctx)
+}
+
 fn dec_lock_count(ctx: &mut Ctx) {
     let prev = LOCK_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     if prev <= 1 {
