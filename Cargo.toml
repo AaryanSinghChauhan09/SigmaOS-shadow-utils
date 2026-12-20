@@ -69,3 +69,7 @@ path = "src/bin/groups.rs"
 [[bin]]
 name = "vipw"
 path = "src/bin/vipw.rs"
+
+[[bin]]
+name = "useradd"
+path = "src/bin/useradd.rs"

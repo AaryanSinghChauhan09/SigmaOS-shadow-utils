@@ -6,6 +6,8 @@
 //! lib/get_uid.c and lib/get_gid.c semantics so malformed database lines
 //! are accepted/rejected exactly like the reference implementation.
 
+pub mod getdate;
+
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -46,6 +48,10 @@ fn digit_val(c: u8, radix: u32) -> Option<u32> {
 pub fn getlong(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     let mut i = 0usize;
+    // strtol skips leading isspace before the optional sign.
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
     let neg = if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
         let n = b[i] == b'-';
         i += 1;
@@ -1842,6 +1848,7 @@ impl CommonioDb {
         self.entries = entries;
         self.changed = false;
         self.isopen = true;
+        self.readonly = false;
     }
 
     /// commonio_locate(): first entry whose eptr name matches.
@@ -2623,14 +2630,11 @@ fn lock_nowait_inner(db: &mut CommonioDb, log: bool, prog: &str) -> bool {
 /// `.lock` file, decrement the global lock count; on the last unlock,
 /// flush caches if anything was written and release lckpwdf.
 pub fn commonio_unlock(db: &mut CommonioDb, ctx: &mut Ctx) -> bool {
-    if db.isopen {
-        db.readonly = true;
-        if !db.commit() {
-            if db.locked {
-                dec_lock_count(ctx);
-            }
-            return false;
+    if db.isopen && !db.commit() {
+        if db.locked {
+            dec_lock_count(ctx);
         }
+        return false;
     }
     if db.locked {
         db.locked = false;
@@ -4518,7 +4522,7 @@ const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
 const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
 
 /// is_btrfs(): statfs f_type == BTRFS_SUPER_MAGIC. 1/0/-1.
-fn is_btrfs(path: &str) -> i32 {
+pub fn is_btrfs(path: &str) -> i32 {
     use rustix::fs::statfs;
     match statfs(path) {
         Ok(s) => {
@@ -4577,6 +4581,815 @@ pub fn btrfs_remove_subvolume(path: &str, ctx: &mut Ctx) -> i32 {
         return 1;
     }
     match run_command(cmd, &["btrfs", "subvolume", "delete", "-C", path], ctx) {
+        Some(0) => 0,
+        _ => 1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// useradd support — prefix_flag lookups, find_new_uid, subordinateio
+// add/find_free_range, copydir (libmisc/{prefix_flag,find_new_uid,
+// subordinateio,copydir,btrfs}.c)
+// ---------------------------------------------------------------------------
+
+/// prefix_getpwuid(): with --prefix, fgetpwent() over the prefixed
+/// passwd file; otherwise getpwuid() (NSS).
+pub fn prefix_getpwuid(uid: u32, root: &Option<String>) -> Option<PasswdEntry> {
+    if let Some(pp) = prefix_paths() {
+        let p = under_root(root, &pp.passwd);
+        return read_nss_passwd(&p).into_iter().find(|e| e.uid == uid);
+    }
+    nss_getpwuid(uid)
+}
+
+/// getgr_nam_gid()/prefix_getgr_nam_gid(): the string is a GID when it
+/// is a fully-consumed strtoll fitting gid_t, else a group name lookup.
+pub fn prefix_getgr_nam_gid(name: &str, root: &Option<String>) -> Option<GrpEntry> {
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(gid) = get_gid(name) {
+        return prefix_getgrgid(gid, root);
+    }
+    prefix_getgrnam(name, root)
+}
+
+/// find_new_uid() (libmisc/find_new_uid.c): mirror of find_new_gid()
+/// over the passwd db. `pw_db` is the locked passwd commonio db
+/// (pw_rewind/pw_next iterate its entries); `uid_exists` is
+/// prefix_getpwuid().is_some(). uid_t is u32 — arithmetic wraps like C.
+pub fn find_new_uid(
+    sys_user: bool,
+    preferred: Option<u32>,
+    pw_db: &CommonioDb,
+    uid_exists: &dyn Fn(u32) -> bool,
+    login_defs: &Path,
+    prog: &str,
+    ctx: &mut Ctx,
+) -> Option<u32> {
+    // get_ranges()
+    let (uid_min, uid_max, preferred_min): (u32, u32, u32) = if sys_user {
+        let min_id = getdef_ulong("SYS_UID_MIN", login_defs, 101) as u32;
+        let uid_def_max = (getdef_ulong("UID_MIN", login_defs, 1000) as u32).wrapping_sub(1);
+        let max_id = getdef_ulong("SYS_UID_MAX", login_defs, uid_def_max as u64) as u32;
+        if max_id < min_id {
+            ctx.eprint(&format!(
+                "{}: Invalid configuration: SYS_UID_MIN ({}), UID_MIN ({}), SYS_UID_MAX ({})\n",
+                prog,
+                min_id,
+                getdef_ulong("UID_MIN", login_defs, 1000),
+                max_id
+            ));
+            return None;
+        }
+        let min_id = if min_id == 0 { 1 } else { min_id };
+        (min_id, max_id, 1u32)
+    } else {
+        let min_id = getdef_ulong("UID_MIN", login_defs, 1000) as u32;
+        let max_id = getdef_ulong("UID_MAX", login_defs, 60000) as u32;
+        if max_id < min_id {
+            ctx.eprint(&format!(
+                "{}: Invalid configuration: UID_MIN ({}), UID_MAX ({})\n",
+                prog, min_id, max_id
+            ));
+            return None;
+        }
+        (min_id, max_id, min_id)
+    };
+
+    // check_uid(): 0 available, 1 EEXIST, 2 ERANGE. prefix_getpwuid
+    // cannot produce other errnos, so the nospam diagnostics are
+    // unreachable and omitted (same as find_new_gid).
+    let in_use = |uid: u32, lo: u32, hi: u32, used_map: Option<&[bool]>| -> i32 {
+        if uid < lo || uid > hi {
+            return 2;
+        }
+        if let Some(m) = used_map {
+            if m[uid as usize] {
+                return 1;
+            }
+        }
+        if uid_exists(uid) {
+            return 1;
+        }
+        0
+    };
+
+    // preferred_uid path.
+    if let Some(pu) = preferred {
+        match in_use(pu, preferred_min, uid_max, None) {
+            0 => {
+                // pw_locate_uid(): not already queued in the db.
+                let queued = pw_db
+                    .entries
+                    .iter()
+                    .filter_map(|e| e.pw.as_ref())
+                    .any(|p| p.uid == pu);
+                if !queued {
+                    return Some(pu);
+                }
+            }
+            1 | 2 => {}
+            _ => {
+                ctx.eprint(&format!(
+                    "{}: Encountered error attempting to use preferred UID: {}\n",
+                    prog,
+                    last_err()
+                ));
+                return None;
+            }
+        }
+    }
+
+    // pw_rewind/pw_next() scan: used-uid bitmap plus lowest/highest
+    // candidate tracking (wrapping uid_t arithmetic like C).
+    let mut used_uids = vec![false; uid_max as usize + 1];
+    let mut highest_found = uid_min;
+    let mut lowest_found = uid_max;
+    for e in &pw_db.entries {
+        let Some(p) = &e.pw else { continue };
+        let uid = p.uid;
+        if uid <= lowest_found && uid >= uid_min {
+            lowest_found = uid.wrapping_sub(1);
+        }
+        if uid >= highest_found && uid <= uid_max {
+            highest_found = uid.wrapping_add(1);
+        }
+        if uid >= uid_min && uid <= uid_max {
+            used_uids[uid as usize] = true;
+        }
+    }
+
+    if sys_user {
+        if lowest_found < uid_min {
+            lowest_found = uid_max;
+        }
+        let mut id = lowest_found;
+        while id >= uid_min {
+            if in_use(id, uid_min, uid_max, Some(&used_uids)) == 0 {
+                return Some(id);
+            }
+            id = id.wrapping_sub(1);
+        }
+        if lowest_found != uid_max {
+            let mut id = uid_max;
+            while id >= uid_min {
+                if in_use(id, uid_min, uid_max, Some(&used_uids)) == 0 {
+                    return Some(id);
+                }
+                id = id.wrapping_sub(1);
+            }
+        }
+    } else {
+        if highest_found > uid_max {
+            highest_found = uid_min;
+        }
+        let mut id = highest_found;
+        while id <= uid_max {
+            if in_use(id, uid_min, uid_max, Some(&used_uids)) == 0 {
+                return Some(id);
+            }
+            id = id.wrapping_add(1);
+        }
+        if highest_found != uid_min {
+            let mut id = uid_min;
+            while id <= uid_max {
+                if in_use(id, uid_min, uid_max, Some(&used_uids)) == 0 {
+                    return Some(id);
+                }
+                id = id.wrapping_add(1);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// subordinateio range search/alloc — lib/subordinateio.c
+// ---------------------------------------------------------------------------
+
+/// subordinate_range_cmp ordering key: (start, count, owner). Entries
+/// without a parsed range sort last (cmp returns 1 for NULL eptr).
+fn sub_range_key(e: &DbEntry) -> Option<(u64, u64, &str)> {
+    e.sub.as_ref().map(|r| (r.start, r.count, r.owner.as_str()))
+}
+
+/// commonio_sort(db, subordinate_range_cmp): stable sort of the non-NIS
+/// prefix; unparseable entries go last. (C's qsort is unstable, but
+/// equal keys are identical ranges so order is unobservable.)
+pub fn sub_sort_ranges(db: &mut CommonioDb) {
+    let end = db
+        .entries
+        .iter()
+        .position(|e| e.nis())
+        .unwrap_or(db.entries.len());
+    if end <= 1 {
+        return;
+    }
+    db.entries[..end].sort_by(|a, b| match (sub_range_key(a), sub_range_key(b)) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(x), Some(y)) => x.cmp(&y),
+    });
+}
+
+/// find_range() (lib/subordinateio.c): first owner range containing
+/// `val`, then — only when db->filename is literally "/etc/subuid" or
+/// "/etc/subgid" — the owner-UID alias pass via getpwnam().
+/// `getpwnam_uid` resolves a name to a uid (nss_getpwnam); `is_sub_db`
+/// is the filename check result computed by the caller from db.filename.
+fn sub_find_range(
+    db: &CommonioDb,
+    owner: &str,
+    val: u64,
+    is_sub_db: bool,
+    getpwnam_uid: &dyn Fn(&str) -> Option<u32>,
+) -> Option<SubRange> {
+    // Exact owner scan: val within [start, start+count-1].
+    for e in &db.entries {
+        let Some(r) = &e.sub else { continue };
+        if r.owner != owner {
+            continue;
+        }
+        let first = r.start;
+        let last = r.start.wrapping_add(r.count).wrapping_sub(1);
+        if val >= first && val <= last {
+            return Some(r.clone());
+        }
+    }
+
+    if !is_sub_db {
+        return None;
+    }
+
+    // UID-alias pass.
+    let owner_uid = getpwnam_uid(owner)?;
+    let owner_uid_string = owner_uid.to_string();
+    for e in &db.entries {
+        let Some(r) = &e.sub else { continue };
+        let first = r.start;
+        let last = r.start.wrapping_add(r.count).wrapping_sub(1);
+        if val < first || val > last {
+            continue;
+        }
+        if r.owner == owner_uid_string {
+            return Some(r.clone());
+        }
+        if let Some(range_uid) = getpwnam_uid(&r.owner) {
+            if range_uid == owner_uid {
+                return Some(r.clone());
+            }
+        }
+    }
+    None
+}
+
+/// have_range() (lib/subordinateio.c): owner covers [start, start+count-1]
+/// through a chain of find_range() hits.
+pub fn have_sub_range(
+    db: &CommonioDb,
+    owner: &str,
+    start: u64,
+    count: u64,
+    getpwnam_uid: &dyn Fn(&str) -> Option<u32>,
+) -> bool {
+    if count == 0 {
+        return false;
+    }
+    let end = start.wrapping_add(count).wrapping_sub(1);
+    let is_sub_db = db.filename == "/etc/subuid" || db.filename == "/etc/subgid";
+    let mut cur = start;
+    loop {
+        let Some(range) = sub_find_range(db, owner, cur, is_sub_db, getpwnam_uid) else {
+            return false;
+        };
+        let last = range.start.wrapping_add(range.count).wrapping_sub(1);
+        if last >= end {
+            return true;
+        }
+        cur = last.wrapping_add(1);
+    }
+}
+
+/// add_range() (lib/subordinateio.c): 1 when the range is already
+/// present, else commonio_append() at the end of the db.
+pub fn sub_add_range(
+    db: &mut CommonioDb,
+    owner: &str,
+    start: u64,
+    count: u64,
+    getpwnam_uid: &dyn Fn(&str) -> Option<u32>,
+) -> bool {
+    let range = SubRange {
+        owner: owner.to_string(),
+        start,
+        count,
+    };
+    if have_sub_range(db, owner, start, count, getpwnam_uid) {
+        return true;
+    }
+    // commonio_append(): push at end (not before NIS), mark changed.
+    db.entries.push(DbEntry {
+        line: None,
+        pw: None,
+        sp: None,
+        gr: None,
+        sg: None,
+        sub: Some(range),
+        changed: true,
+    });
+    db.changed = true;
+    true
+}
+
+/// find_free_range() (lib/subordinateio.c): lowest `count`-sized hole
+/// inside [min, max] after sorting the db. Returns None on ULONG_MAX.
+pub fn find_free_range_sub(db: &mut CommonioDb, min: u64, max: u64, count: u64) -> Option<u64> {
+    if count == 0 || max < min {
+        return None;
+    }
+    sub_sort_ranges(db);
+
+    let mut low = min;
+    for e in &db.entries {
+        let Some(r) = &e.sub else { continue };
+        let first = r.start;
+        let last = first.wrapping_add(r.count).wrapping_sub(1);
+        // Find the top end of the hole before this range.
+        let mut high = first;
+        if high > max.wrapping_add(1) {
+            high = max.wrapping_add(1);
+        }
+        if high > low && high.wrapping_sub(low) >= count {
+            return Some(low);
+        }
+        // Compute the low end of the next hole.
+        if low < last.wrapping_add(1) {
+            low = last.wrapping_add(1);
+        }
+        if low > max {
+            return None;
+        }
+    }
+    if max.wrapping_sub(low).wrapping_add(1) >= count {
+        return Some(low);
+    }
+    None // ULONG_MAX
+}
+
+/// find_new_sub_uids()/find_new_sub_gids() (libmisc): validate the
+/// SUB_{UID,GID}_{MIN,MAX,COUNT} triple then find_free_range on `db`.
+/// Returns (start, count) or None after printing the C diagnostics.
+pub fn find_new_sub_ids(
+    db: &mut CommonioDb,
+    is_uid: bool,
+    login_defs: &Path,
+    prog: &str,
+    ctx: &mut Ctx,
+) -> Option<(u64, u64)> {
+    let (pfx, kind) = if is_uid {
+        ("SUB_UID", "UID")
+    } else {
+        ("SUB_GID", "GID")
+    };
+    let min = getdef_ulong(&format!("{}_MIN", pfx), login_defs, 100000);
+    let max = getdef_ulong(&format!("{}_MAX", pfx), login_defs, 600100000);
+    let count = getdef_ulong(&format!("{}_COUNT", pfx), login_defs, 65536);
+    if min > max || count >= max || min.wrapping_add(count).wrapping_sub(1) > max {
+        ctx.eprint(&format!(
+            "{}: Invalid configuration: {}_MIN ({}), {}_MAX ({}), {}_COUNT ({})\n",
+            prog, pfx, min, pfx, max, pfx, count
+        ));
+        return None;
+    }
+    match find_free_range_sub(db, min, max, count) {
+        Some(start) => Some((start, count)),
+        None => {
+            ctx.eprint(&format!(
+                "{}: Can't get unique subordinate {} range\n",
+                prog, kind
+            ));
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// copydir — libmisc/copydir.c (useradd's skel copy; Debian builds
+// --without-acl --without-attr, and SELinux calls are no-ops when
+// disabled, so only the plain copy paths are ported)
+// ---------------------------------------------------------------------------
+
+/// (uid_t)-1 / (gid_t)-1 sentinels used by copy_tree().
+pub const COPY_OWNER_KEEP: u32 = u32::MAX;
+
+struct CopyLink {
+    dev: u64,
+    ino: u64,
+    count: u64,
+    name: String,
+}
+
+struct CopyCtx {
+    prog: String,
+    src_orig: String,
+    dst_orig: String,
+    links: Vec<CopyLink>,
+    old_uid: u32,
+    new_uid: u32,
+    old_gid: u32,
+    new_gid: u32,
+}
+
+/// copy_tree() entry point. old/new uid/gid use COPY_OWNER_KEEP (-1)
+/// semantics. Returns 0 on success, -1 on the first error (callers of
+/// useradd ignore the result, matching C).
+pub fn copy_tree(
+    src_root: &str,
+    dst_root: &str,
+    copy_root: bool,
+    old_uid: u32,
+    new_uid: u32,
+    old_gid: u32,
+    new_gid: u32,
+) -> i32 {
+    let mut cx = CopyCtx {
+        prog: "useradd".into(),
+        src_orig: String::new(),
+        dst_orig: String::new(),
+        links: Vec::new(),
+        old_uid,
+        new_uid,
+        old_gid,
+        new_gid,
+    };
+    copy_tree_impl(src_root, dst_root, copy_root, &mut cx)
+}
+
+fn copy_tree_impl(src: &str, dst: &str, copy_root: bool, cx: &mut CopyCtx) -> i32 {
+    if copy_root {
+        // fstatat(dst)==0 || errno != ENOENT → -1; only a clean ENOENT
+        // lets the copy proceed.
+        match fs::symlink_metadata(dst) {
+            Ok(_) => return -1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return -1,
+        }
+        let Ok(md) = fs::symlink_metadata(src) else {
+            return -1;
+        };
+        if !md.file_type().is_dir() {
+            // "%s: %s is not a directory" goes to the log fd (stderr).
+            eprintln!("{}: {} is not a directory", cx.prog, src);
+            return -1;
+        }
+        return copy_entry(src, dst, cx);
+    }
+
+    // Both directories must exist and be real directories.
+    let Ok(smd) = fs::symlink_metadata(src) else {
+        return -1;
+    };
+    if !smd.file_type().is_dir() {
+        return -1;
+    }
+    let Ok(dmd) = fs::symlink_metadata(dst) else {
+        return -1;
+    };
+    if !dmd.file_type().is_dir() {
+        return -1;
+    }
+
+    if cx.src_orig.is_empty() {
+        cx.src_orig = src.to_string();
+        cx.dst_orig = dst.to_string();
+    }
+
+    let rd = match fs::read_dir(src) {
+        Ok(r) => r,
+        Err(_) => return -1,
+    };
+    for ent in rd {
+        let Ok(ent) = ent else { return -1 };
+        let name = ent.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == "." || name == ".." {
+            continue;
+        }
+        let sname = format!("{}/{}", src, name);
+        let dname = format!("{}/{}", dst, name);
+        if copy_entry(&sname, &dname, cx) != 0 {
+            return -1;
+        }
+    }
+    0
+}
+
+fn copy_entry(src: &str, dst: &str, cx: &mut CopyCtx) -> i32 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = fs::symlink_metadata(src) else {
+        // If we cannot stat the file, do not care.
+        return 0;
+    };
+    let mode = md.mode();
+    let mt = (md.atime(), md.atime_nsec(), md.mtime(), md.mtime_nsec());
+    let fmt = mode & 0o170000;
+    if fmt == 0o040000 {
+        copy_dir(src, dst, &md, mt, cx)
+    } else if fmt == 0o120000 {
+        copy_symlink(src, dst, &md, mt, cx)
+    } else if let Some(lp_idx) = check_link(src, &md, cx) {
+        copy_hardlink(dst, cx, lp_idx)
+    } else if fmt != 0o100000 {
+        copy_special(src, dst, &md, mt, cx)
+    } else {
+        copy_file(src, dst, &md, mt, cx)
+    }
+}
+
+/// chown_if_needed()/fchown_if_needed() shared tail: compute the
+/// (uid, gid) pair then perform the chown. `st` is the lstat of src.
+fn chown_targets(md: &fs::Metadata, cx: &CopyCtx) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    let mut tmpuid = if cx.old_uid == COPY_OWNER_KEEP || md.uid() == cx.old_uid {
+        cx.new_uid
+    } else {
+        COPY_OWNER_KEEP
+    };
+    if tmpuid == COPY_OWNER_KEEP {
+        tmpuid = md.uid();
+    }
+    let mut tmpgid = if cx.old_gid == COPY_OWNER_KEEP || md.gid() == cx.old_gid {
+        cx.new_gid
+    } else {
+        COPY_OWNER_KEEP
+    };
+    if tmpgid == COPY_OWNER_KEEP {
+        tmpgid = md.gid();
+    }
+    (tmpuid, tmpgid)
+}
+
+fn chownat_path(path: &str, uid: u32, gid: u32) -> bool {
+    use rustix::fs::{chownat, AtFlags, CWD};
+    use rustix::process::{Gid, Uid};
+    chownat(
+        CWD,
+        path,
+        Some(Uid::from_raw(uid)),
+        Some(Gid::from_raw(gid)),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .is_ok()
+}
+
+fn chownat_if_needed(dst: &str, md: &fs::Metadata, cx: &CopyCtx) -> i32 {
+    let (u, g) = chown_targets(md, cx);
+    if chownat_path(dst, u, g) {
+        0
+    } else {
+        -1
+    }
+}
+
+fn chmod_path(path: &str, mode: u32) -> bool {
+    use rustix::fs::{chmodat, AtFlags, Mode, CWD};
+    chmodat(
+        CWD,
+        path,
+        Mode::from_raw_mode(mode),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .is_ok()
+}
+
+fn utime_path_full(path: &str, mt: (i64, i64, i64, i64)) -> bool {
+    use rustix::fs::{utimensat, AtFlags, Timespec, Timestamps, CWD};
+    let ts = Timestamps {
+        last_access: Timespec {
+            tv_sec: mt.0,
+            tv_nsec: mt.1,
+        },
+        last_modification: Timespec {
+            tv_sec: mt.2,
+            tv_nsec: mt.3,
+        },
+    };
+    utimensat(CWD, path, &ts, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+}
+
+fn copy_dir(
+    src: &str,
+    dst: &str,
+    md: &fs::Metadata,
+    mt: (i64, i64, i64, i64),
+    cx: &mut CopyCtx,
+) -> i32 {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    // mkdirat(dst_dir, name, 0700)
+    if fs::DirBuilder::new().mode(0o700).create(dst).is_err() {
+        return -1;
+    }
+    if chownat_if_needed(dst, md, cx) != 0 {
+        return -1;
+    }
+    use std::os::unix::fs::MetadataExt;
+    if fs::set_permissions(dst, fs::Permissions::from_mode(md.mode() & 0o7777)).is_err() {
+        return -1;
+    }
+    if copy_tree_impl(src, dst, false, cx) != 0 {
+        return -1;
+    }
+    if !utime_path_full(dst, mt) {
+        return -1;
+    }
+    0
+}
+
+fn copy_symlink(
+    src: &str,
+    dst: &str,
+    md: &fs::Metadata,
+    mt: (i64, i64, i64, i64),
+    cx: &mut CopyCtx,
+) -> i32 {
+    let Ok(oldlink) = fs::read_link(src) else {
+        return -1;
+    };
+    let oldlink = oldlink.to_string_lossy().into_owned();
+    // Links pointing inside src_orig are rewritten to dst_orig
+    // (strncmp prefix match, like C).
+    let newlink = if oldlink.starts_with(&cx.src_orig) {
+        format!("{}{}", cx.dst_orig, &oldlink[cx.src_orig.len()..])
+    } else {
+        oldlink
+    };
+    if std::os::unix::fs::symlink(&newlink, dst).is_err() {
+        return -1;
+    }
+    if chownat_if_needed(dst, md, cx) != 0 {
+        return -1;
+    }
+    if !utime_path_full(dst, mt) {
+        return -1;
+    }
+    0
+}
+
+fn check_link(src: &str, md: &fs::Metadata, cx: &mut CopyCtx) -> Option<usize> {
+    use std::os::unix::fs::MetadataExt;
+    let (dev, ino, nlink) = (md.dev(), md.ino(), md.nlink());
+    for (i, lp) in cx.links.iter().enumerate() {
+        if lp.dev == dev && lp.ino == ino {
+            return Some(i);
+        }
+    }
+    if nlink == 1 {
+        return None;
+    }
+    // ln_name = dst_orig + (src - src_orig)
+    let suffix = src.strip_prefix(&cx.src_orig).unwrap_or("");
+    cx.links.push(CopyLink {
+        dev,
+        ino,
+        count: nlink,
+        name: format!("{}{}", cx.dst_orig, suffix),
+    });
+    None
+}
+
+fn copy_hardlink(dst: &str, cx: &mut CopyCtx, lp_idx: usize) -> i32 {
+    let name = cx.links[lp_idx].name.clone();
+    if fs::hard_link(&name, dst).is_err() {
+        return -1;
+    }
+    // If the file could be unlinked, decrement the links counter,
+    // and forget about this link if it was the last reference.
+    cx.links[lp_idx].count -= 1;
+    if cx.links[lp_idx].count == 0 {
+        cx.links.remove(lp_idx);
+    }
+    0
+}
+
+fn copy_special(
+    _src: &str,
+    dst: &str,
+    md: &fs::Metadata,
+    mt: (i64, i64, i64, i64),
+    cx: &mut CopyCtx,
+) -> i32 {
+    use rustix::fs::{mknodat, FileType, Mode, CWD};
+    use std::os::unix::fs::MetadataExt;
+    let ftype = FileType::from_raw_mode(md.mode());
+    let mode = Mode::from_raw_mode(md.mode() & !0o7777);
+    let dev = md.rdev();
+    if mknodat(CWD, dst, ftype, mode, dev).is_err() {
+        return -1;
+    }
+    if chownat_if_needed(dst, md, cx) != 0 {
+        return -1;
+    }
+    if !chmod_path(dst, md.mode() & 0o7777) {
+        return -1;
+    }
+    if !utime_path_full(dst, mt) {
+        return -1;
+    }
+    0
+}
+
+fn fchown_if_needed_file(f: &std::fs::File, md: &fs::Metadata, cx: &CopyCtx) -> i32 {
+    let (u, g) = chown_targets(md, cx);
+    use rustix::fs::fchown;
+    use rustix::process::{Gid, Uid};
+    if fchown(f, Some(Uid::from_raw(u)), Some(Gid::from_raw(g))).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+fn copy_file(
+    src: &str,
+    dst: &str,
+    md: &fs::Metadata,
+    mt: (i64, i64, i64, i64),
+    cx: &mut CopyCtx,
+) -> i32 {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    // src: O_RDONLY|O_NOFOLLOW|O_CLOEXEC
+    const O_NOFOLLOW: i32 = 0o400000;
+    let ifd = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(src)
+    {
+        Ok(f) => f,
+        Err(_) => return -1,
+    };
+    // dst: O_WRONLY|O_CREAT|O_EXCL|O_TRUNC|O_NOFOLLOW|O_CLOEXEC, 0600
+    let ofd = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .truncate(true)
+        .custom_flags(O_NOFOLLOW)
+        .mode(0o600)
+        .open(dst)
+    {
+        Ok(f) => f,
+        Err(_) => return -1,
+    };
+    if fchown_if_needed_file(&ofd, md, cx) != 0 {
+        return -1;
+    }
+    use rustix::fs::fchmod;
+    use rustix::fs::Mode as RMode;
+    use std::os::unix::fs::MetadataExt;
+    if fchmod(&ofd, RMode::from_raw_mode(md.mode() & 0o7777)).is_err() {
+        return -1;
+    }
+    let mut r = ifd;
+    let mut w = ofd;
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if w.write_all(&buf[..n]).is_err() {
+                    return -1;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return -1,
+        }
+    }
+    drop(r);
+    if w.sync_all().is_err() {
+        // close(ofd) failure path: C checks close() result.
+        return -1;
+    }
+    drop(w);
+    if !utime_path_full(dst, mt) {
+        return -1;
+    }
+    0
+}
+
+/// btrfs_create_subvolume(): `btrfs subvolume create <path>`.
+/// Returns the raw wait-status truthiness like btrfs_remove_subvolume.
+pub fn btrfs_create_subvolume(path: &str, ctx: &mut Ctx) -> i32 {
+    let Some(cmd) = btrfs_cmd() else {
+        return 1;
+    };
+    let Ok(md) = fs::metadata(cmd) else { return 1 };
+    use std::os::unix::fs::PermissionsExt;
+    if md.permissions().mode() & 0o111 == 0 {
+        return 1;
+    }
+    match run_command(cmd, &["btrfs", "subvolume", "create", path], ctx) {
         Some(0) => 0,
         _ => 1,
     }

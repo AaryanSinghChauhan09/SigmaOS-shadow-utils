@@ -18,7 +18,7 @@ lookup (getdef_ulong), Debian 4ubuntu3.4 process_root_flag — a full
 getopt_long pass over the tool's own specs that prints each diagnostic
 once, then process_flags' second pass prints them again (lazy Getopt
 iterator preserves early-exit truncation); `-R` file access resolves
-under the root dir except vipw and userdel, which perform a real
+under the root dir except vipw, userdel and useradd, which perform a real
 chroot(2) so subprocesses (editor, run_parts hooks, zsysctl, btrfs,
 NSS) see chroot paths (times render UTC inside a chroot like the real
 tools do without /etc/localtime), chkname numeric/hex/
@@ -60,18 +60,28 @@ Parser fidelity notes (verified empirically):
 - Real chage infinite-loops (pure CPU, realloc growth) on shadow entries
   whose numeric fields hit strtol ERANGE (e.g. 20-digit values) — port
   skips the entry instead; documented divergence.
-- strtoday()'s get_date() is approximated by a token scan (explicit
-  dates, month/weekday names, relative keywords, separator-only
-  strings); exotic getdate inputs may diverge — the parsed value is
-  never observable through `-l` anyway.
+- getdate.rs is a faithful port of gnulib get_date (yacc tables
+  transcribed verbatim, table-driven parser, localtime/mktime via
+  chrono::Local); strtoday verified byte-identical vs the real
+  implementation on 40+ inputs in both TZ modes.
 
 Differential-verified vs Debian shadow 4.13+dfsg1-4ubuntu3.4: 87 +
 72 chage + 82 pwck/grpck + 240 conv + 36 vipw/vigr + 45 NSS +
-42 groupadd + 35 groupdel + 49 groupmod + 54 userdel cases
-byte-identical (stdout/stderr/rc plus resulting file bytes incl.
+42 groupadd + 35 groupdel + 49 groupmod + 54 userdel +
+55 useradd cases byte-identical (stdout/stderr/rc plus resulting file bytes incl.
 modes) covering -R chroot fixtures, u32-boundary shadow fields,
 non-root permission paths, O_CREAT file creation, orphan/duplicate
 entries, getopt double-diagnostics, and error paths.
+
+- `useradd`: full port — defaults file (-D show/set incl. the
+  temp-file-left-on-error quirk), -G canonical-name resolution,
+  USERGROUPS_ENAB private group, subuid/subgid range allocation,
+  create_home (zsysctl child with /dev/null stdio redirect),
+  copy_tree skel copy, create_mail (mail group 0660 / fallback 0600),
+  faillog/lastlog/tallylog resets, useradd-pre/post.d hooks.
+  commonio_unlock() commits pending changes (commonio_close
+  semantics) — get_groups() legitimately opens+closes the group db
+  before open_files() reopens it; readonly is reset on reload.
 
 Debian 4ubuntu3.4 delta notes (oracle upgraded mid-port):
 
