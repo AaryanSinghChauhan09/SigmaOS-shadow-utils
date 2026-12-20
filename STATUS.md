@@ -19,3 +19,16 @@
 - Read `.agents/skills/sigmaos-shadow-utils-maintenance/SKILL.md` before making changes.
 - **Comparable Open-Source OS Benchmarks:** GNU/BSD coreutils, ripgrep/fd (zero-alloc streaming), git/Jujutsu, cargo-nextest, POSIX/SUSv4.
 - Follow SigmaOS engineering standards: no stubs, SigmaOS identity only, single `main` branch, zero hardcoded secrets, AAA + FIRST tests.
+
+## Debian-Edition Readiness
+
+SigmaOS ships two base tracks (Arch pacman / Debian trixie apt). Debian-track obligations for this component:
+
+- [ ] `.deb` packaging: lintian-clean build (component `build-deb.sh` or the
+      `SigmaOS-pkgs-deb` `trixie-sigmaos` overlay) with a
+      `dpkg-parsechangelog`-valid `debian/changelog`.
+- [ ] Debian-track semantics: match the reference tool's Debian behavior
+      (config paths, exit codes, systemd units). If consumed by the live
+      image, add it via `iso/debian-live` package lists or `includes.chroot`
+      and verify through the `debian-installer-e2e` / `debian-live-build`
+      gates rather than the Arch ISO path.
