@@ -11,13 +11,13 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Implementation:** Rust crate — 24 source file(s), ~24055 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** no `tests/` dir · **CI workflows:** 0
-- **Last commit:** docs: add Debian-edition readiness section to STATUS.md (2026-12-20)
+- **Last commit:** docs: add missing LICENSE/CONTRIBUTING/SECURITY/CHANGELOG fleet-standard files (2026-12-20)
 - **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-shadow-utils.git
-- **Unpushed commits:** 0
+- **Unpushed commits:** 1
 - **Registry:** NOT in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** sigmaos-nologin, sigmaos-expiry, sigmaos-faillog, sigmaos-lastlog, nologin, expiry, faillog, lastlog, sigmaos-chage, chage, pwck, grpck, pwconv, pwunconv, grpconv, grpunconv, id, groups, groupadd, groupdel, groupmod, userdel, useradd, gpasswd
