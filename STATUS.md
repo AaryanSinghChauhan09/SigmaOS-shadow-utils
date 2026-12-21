@@ -32,3 +32,16 @@ SigmaOS ships two base tracks (Arch pacman / Debian trixie apt). Debian-track ob
       image, add it via `iso/debian-live` package lists or `includes.chroot`
       and verify through the `debian-installer-e2e` / `debian-live-build`
       gates rather than the Arch ISO path.
+
+<!-- sigmaos-whats-next:begin -->
+
+## What's next
+
+- **Declared maturity:** `Implemented`
+- **Next milestone:** usermod/passwd family (PAM/crypt-dependent)
+- **Test evidence:** cargo test + 891 differential cases vs shadow 4.13 (byte-identical stdout/stderr/rc and resulting database file bytes; NSS tools verified under user+mount namespaces with fixture /etc/passwd|group|nsswitch.conf)
+- Declared next milestone: usermod/passwd family (PAM/crypt-dependent)
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
+
+<!-- sigmaos-whats-next:end -->
