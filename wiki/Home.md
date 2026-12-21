@@ -4,7 +4,7 @@ shadow-utils tools: nologin, expiry, faillog, lastlog, chage, pwck, grpck, pwcon
 
 ## Overview
 
-`SigmaOS-shadow-utils` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-shadow-utils` — shadow-utils tools: nologin, expiry, faillog, lastlog, chage, pwck, grpck, pwconv/pwunconv, grpconv/grpunconv, id, groups, vipw/vigr, groupadd, groupdel, groupmod, userdel, useradd, gpasswd — faithful ports of Debian shadow 4.13 (4ubuntu3.4) semantics. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
