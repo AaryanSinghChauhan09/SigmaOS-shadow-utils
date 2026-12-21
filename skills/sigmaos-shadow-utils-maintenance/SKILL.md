@@ -19,18 +19,18 @@ Use this skill whenever modifying `SigmaOS-shadow-utils` code, tests, manifests,
 | **Category** | Utilities |
 | **Language** | rust |
 | **License** | GPL-3.0-or-later |
-| **Tier** | Not recorded |
+| **Tier** | Tier 3 |
 | **Provides** | "sigmaos-nologin", "sigmaos-expiry", "sigmaos-faillog", "sigmaos-lastlog", "nologin", "expiry", "faillog", "lastlog", "sigmaos-chage", "chage", "pwck", "grpck", "pwconv", "pwunconv", "grpconv", "grpunconv", "id", "groups", "groupadd", "groupdel", "groupmod", "userdel", "useradd", "gpasswd" |
 | **Depends on** | None declared |
 
 ## 2. Current Status
 
-- **Working State:** Not recorded
-- **Maturity:** Not recorded
-- **Test Evidence:** Not recorded
-- **Next Milestone:** Not recorded
-- **CI Workflows:** Not recorded
-- **Git State:** Not recorded
+- **Working State:** Implemented — see STATUS.md
+- **Maturity:** Implemented
+- **Test Evidence:** 5 cargo #[test] cases; see STATUS.md for verification evidence
+- **Next Milestone:** See STATUS.md §1 and wiki REMAINING_WORK.md backlog
+- **CI Workflows:** none detected
+- **Git State:** `main` @ 363d053; uncommitted changes present
 
 ## 3. Rules & Guidelines
 
