@@ -8,7 +8,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-shadow-utils
 - **Description:** shadow-utils tools: nologin, expiry, faillog, lastlog, chage, pwck, grpck, pwconv/pwunconv, grpconv/grpunconv, id, groups, vipw/vigr, groupadd, groupdel, groupmod, userdel, useradd, gpasswd — faithful ports of Debian shadow 4.13 (4ubuntu3.4) semantics
-- **Implementation:** Rust crate — 24 source file(s), ~24055 LOC
+- **Implementation:** Rust — 24 source file(s), ~24055 LOC + 1 shell script(s), ~79 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** no `tests/` dir · **CI workflows:** 0
 - **Last commit:** docs(contributing): replace stub with fleet-standard guide (2026-12-21)
