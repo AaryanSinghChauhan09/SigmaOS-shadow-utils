@@ -3,7 +3,7 @@ name = "SigmaOS-shadow-utils"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "shadow-utils inspection tools: nologin, expiry, faillog, lastlog"
+description = "shadow-utils tools: nologin, expiry, faillog, lastlog, chage, pwck, grpck, pwconv/pwunconv, grpconv/grpunconv, id, groups, vipw/vigr, groupadd, groupdel, groupmod, userdel, useradd, gpasswd — faithful ports of Debian shadow 4.13 (4ubuntu3.4) semantics"
 
 [lib]
 name = "shadow_utils"
