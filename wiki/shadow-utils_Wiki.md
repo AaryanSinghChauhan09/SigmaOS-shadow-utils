@@ -6,7 +6,7 @@ shadow-utils tools: nologin, expiry, faillog, lastlog, chage, pwck, grpck, pwcon
 
 SigmaOS-shadow-utils is a SigmaOS component. **Language:** rust · **Tier:** 3 · **Stability:** beta
 
-**Provides:** `sigmaos-nologin` `sigmaos-expiry` `sigmaos-faillog` `sigmaos-lastlog` `nologin` `expiry` `faillog` `lastlog` `sigmaos-chage` `chage` `pwck` `grpck` `pwconv` `pwunconv` `grpconv` `grpunconv` `id` `groups` `groupadd` `groupdel` `groupmod` `userdel` `useradd`
+**Provides:** `sigmaos-nologin`, `sigmaos-expiry`, `sigmaos-faillog`, `sigmaos-lastlog`, `nologin`, `expiry`, `faillog`, `lastlog`, `sigmaos-chage`, `chage`, `pwck`, `grpck`, `pwconv`, `pwunconv`, `grpconv`, `grpunconv`, `id`, `groups`, `groupadd`, `groupdel`, `groupmod`, `userdel`, `useradd`, `gpasswd`
 
 **Depends on:** (none)
 
