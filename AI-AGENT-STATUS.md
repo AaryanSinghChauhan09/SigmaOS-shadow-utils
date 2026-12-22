@@ -20,7 +20,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
-- **Provides:** sigmaos-nologin, sigmaos-expiry, sigmaos-faillog, sigmaos-lastlog, nologin, expiry, faillog, lastlog, sigmaos-chage, chage, pwck, grpck, pwconv, pwunconv, grpconv, grpunconv, id, groups, groupadd, groupdel, groupmod, userdel, useradd, gpasswd
+- **Provides:** `sigmaos-nologin`, `sigmaos-expiry`, `sigmaos-faillog`, `sigmaos-lastlog`, `nologin`, `expiry`, `faillog`, `lastlog`, `sigmaos-chage`, `chage`, `pwck`, `grpck`, `pwconv`, `pwunconv`, `grpconv`, `grpunconv`, `id`, `groups`, `groupadd`, `groupdel`, `groupmod`, `userdel`, `useradd`, `gpasswd`
 - **Depends on:** —
 
 ## What's next
