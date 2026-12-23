@@ -4,6 +4,7 @@ tier = 3
 stability = "beta"
 language = "rust"
 description = "shadow-utils tools: nologin, expiry, faillog, lastlog, chage, pwck, grpck, pwconv/pwunconv, grpconv/grpunconv, id, groups, vipw/vigr, groupadd, groupdel, groupmod, userdel, useradd, gpasswd — faithful ports of Debian shadow 4.13 (4ubuntu3.4) semantics"
+license = "GPL-3.0-or-later"
 upstream = []
 
 [contract]
