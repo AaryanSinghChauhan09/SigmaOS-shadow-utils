@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** shadow-utils tools: nologin, expiry, faillog, lastlog, chage, pwck, grpck, pwconv/pwunconv, grpconv/grpunconv, id, groups, vipw/vigr, groupadd, groupdel, groupmod, userdel, useradd, gpasswd — faithful ports of Debian shadow 4.13 (4ubuntu3.4) semantics
+- **Description:** shadow-utils tools: nologin, expiry, faillog, lastlog, chage, pwck, grpck, pwconv/pwunconv, grpconv/grpunconv, id, groups, vipw/vigr, groupadd, groupdel, groupmod, userdel, useradd, gpasswd — SigmaOS-native shadow 4.13 semantics
 - **Category / Domain:** `system` (CLI Utilities, Coreutils, Developer Tools & Libraries)
 - **Primary Language:** `Rust` · **Source Files:** 15 (8295 non-empty LOC) · **Dedicated Test Files:** 0
 - **Rust Safety Guard (`#![forbid(unsafe_code)]`):** Yes
